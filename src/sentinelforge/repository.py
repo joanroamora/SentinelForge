@@ -18,6 +18,7 @@ from .argument_lineage import (
     require_corroboration,
 )
 from .contracts import AnalysisReport, ReportRevision
+from .coordination import FindingResult
 from .local_scan import LocalScanReport
 from .monitor import (
     MonitorAnswerReceipt,
@@ -329,6 +330,27 @@ class SQLiteReportRepository:
         with self._connection() as connection:
             return self._read_scan(connection, analysis_id, revision)
 
+    def save_finding_result(self, analysis_id: str, fingerprint: str, result: FindingResult) -> ScanCase:
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            case = self._read_scan(connection, analysis_id)
+            if case is None:
+                raise LookupError("local_scan_not_found")
+            task = next((item for item in case.coordinator_state().tasks
+                         if item.signal_fingerprint == fingerprint), None)
+            if task is None:
+                raise LookupError("scan_signal_not_found")
+            if task.stage != "pending":
+                return case
+            payload = case.model_dump()
+            payload.update(schema_version="1.3", revision=case.revision + 1)
+            payload.setdefault("finding_results", {})[fingerprint] = result.model_dump()
+            revised = ScanCase.model_validate(payload)
+            self._insert_scan(connection, revised)
+            self._append_event(connection, analysis_id, "local_finding_processed",
+                               {"signal_fingerprint": fingerprint, "revision": revised.revision})
+            return revised
+
     def list_local_scans(self, *, limit: int = 25, offset: int = 0) -> list[ScanCase]:
         if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("invalid_scan_pagination")
@@ -407,7 +429,7 @@ class SQLiteReportRepository:
                 if case.argument_investigation is not None:
                     raise LineageError("lineage_already_recorded")
                 payload = case.model_dump()
-                payload.update(schema_version="1.2", revision=case.revision + 1,
+                payload.update(schema_version="1.3" if case.finding_results else "1.2", revision=case.revision + 1,
                                argument_investigation=investigation.model_dump())
                 revised = ScanCase.model_validate(payload)
                 self._insert_scan(connection, revised)
@@ -449,7 +471,7 @@ class SQLiteReportRepository:
                 if case.source_review is not None:
                     raise SourceReviewError("source_review_already_recorded")
                 payload = case.model_dump()
-                payload.update(schema_version="1.1", revision=case.revision + 1,
+                payload.update(schema_version="1.3" if case.finding_results else "1.1", revision=case.revision + 1,
                                source_review=review.model_dump())
                 revised = ScanCase.model_validate(payload)
                 self._insert_scan(connection, revised)

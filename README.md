@@ -3,6 +3,9 @@
 **Multi-Agent Security Analysis Platform**  
 **Estado:** workspace local con detector Python acotado, corroboración de la fuente e investigación del origen del comando mediante asignaciones simples en una función, con comprobador separado. Expedientes SQLite versionados y contexto humano sin verificar. Disponible por CLI/API/web, con una demo simulada identificada.
 
+El coordinador local guarda el progreso por alerta. Al reabrir el expediente con
+el archivo original puedes continuar los pendientes desde la terminal, la web o la API.
+
 La evaluación local añade 28 casos sintéticos etiquetados y métricas separadas de detección/localización/trazado. El motor 1.8 reconoce imports en bloques `if True` de módulo formados solo por imports y sin `else`, además de hasta ocho capturas encadenadas, las anotaciones admitidas y los ámbitos independientes ya soportados. Con corroboración y trazado acotado del argumento, localiza 19/19 señales y sus 19 recorridos coinciden con las referencias, incluidos 4 inconclusos. Las etiquetas son de desarrollo, sin auditoría independiente; no miden seguridad general.
 
 El evaluador 1.1 permite elegir ese corpus `baseline` o un [desafío separado de 20 casos](docs/19_CORPUS_DE_DESAFIO.md): `evaluate --corpus challenge` localiza 13/13 señales y sus recorridos coinciden con las referencias con el motor 1.8, frente a 12/13 en 1.7. Ambos corpus conservan etiquetas y hash; resolverlos no acredita cobertura en proyectos reales. La [capa de imports constantes](docs/24_IMPORTS_CONSTANTES_DE_MODULO.md) explica la comparación, el rechazo de imports competidores y las fronteras del trazado que se conservan.
@@ -61,6 +64,7 @@ Un flujo vertical demostrable: un proyecto Python de prueba es recibido por CLI 
 - [Consolidación local: validación y evidencia](docs/25_CONSOLIDACION_LOCAL.md)
 - [Referencias externas locales y procedencia declarada](docs/26_REFERENCIAS_EXTERNAS.md)
 - [Probar el paquete instalable en un entorno limpio](docs/27_VALIDACION_DEL_PAQUETE.md)
+- [Coordinador por alerta y recuperación del trabajo](docs/adr/0023-coordinador-por-alerta.md)
 - [ADR 0021: referencias externas locales](docs/adr/0021-referencias-externas-locales.md)
 - [ADR 0020: validación local y evidencia](docs/adr/0020-validacion-local-y-evidencia.md)
 - [ADR 0019: imports constantes de módulo](docs/adr/0019-imports-constantes-de-modulo.md)
@@ -114,6 +118,30 @@ La animación aparece brevemente en los resultados visuales. `--no-animation` an
 Para corroborar un expediente, usar el archivo original con `scan-verify ID ARCHIVO --submission-id UUID --format pretty` o la sección **Corroboración de la fuente** en la web. Se compara el hash y se revisa el patrón con una implementación separada. El resultado crea una nueva revisión; no confirma explotabilidad ni verifica las declaraciones humanas. Consulta [alcance y ejemplos](docs/13_CORROBORACION_DE_FUENTES.md).
 
 Después de corroborar, `scan-trace ID ARCHIVO --submission-id UUID --format pretty` o **Origen del comando** en la web reconstruye asignaciones simples dentro de una función y contrasta los pasos con otra estrategia. El diagrama y el árbol de terminal distinguen recorridos reproducidos, inconclusos y no reproducidos. Se guardan identificadores y ubicaciones, sin valores literales ni código. Consulta [límites, contrato y ejemplos](docs/14_ORIGEN_DEL_COMANDO.md).
+
+## Reanudar una investigación por alerta
+
+En la web, abre un expediente y elige una alerta en **Coordinador de alertas**.
+Aporta el archivo original. El coordinador corrobora esa señal, rastrea el argumento
+cuando corresponde y guarda el resultado de la comprobación independiente.
+Cada alerta terminada crea una revisión. Puedes cerrar la aplicación entre alertas.
+
+El ejemplo local contiene dos señales. En PowerShell, desde la raíz del repositorio:
+
+```powershell
+$sfPython = '.\.venv\Scripts\python.exe'
+$ejemplo = 'tests/fixtures/local_scan/argument_origins.py'
+$expediente = (& $sfPython -m sentinelforge.cli scan $ejemplo --format json | Out-String) | ConvertFrom-Json
+& $sfPython -m sentinelforge.cli scan-coordinator $expediente.id $ejemplo --signal $expediente.report.signals[0].fingerprint --format pretty
+& $sfPython -m sentinelforge.cli scan-coordinator $expediente.id --format pretty
+& $sfPython -m sentinelforge.cli scan-coordinator $expediente.id $ejemplo --format pretty
+```
+
+La última orden procesa las alertas que siguen pendientes. Cada invocación arranca
+un proceso nuevo. Al repetirla con los mismos bytes se recuperan los resultados
+guardados. El JSON del expediente conserva la evidencia en cada revisión.
+El [diseño y el contrato HTTP](docs/adr/0023-coordinador-por-alerta.md) explican
+qué pasa con un fallo técnico, una señal inconclusa y los expedientes anteriores.
 
 ## Validar la base local antes de integrar cambios
 

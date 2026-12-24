@@ -14,6 +14,15 @@
 <p id="case-review-hint" class="muted"></p><div id="case-review-results"></div>
 <p class="fine-print">Corroborar un patrón estático no confirma explotabilidad ni verifica declaraciones humanas.</p>
 </section>
+<section id="case-coordinator" class="card" hidden aria-labelledby="coordinator-title">
+<div class="card-heading"><h2 id="coordinator-title">Coordinador de alertas</h2><span id="coordinator-count" class="badge amber"></span></div>
+<ul id="coordinator-tasks"></ul>
+<form id="coordinator-form" hidden>
+<label for="coordinator-file">Archivo original</label><input id="coordinator-file" type="file" accept=".py">
+<label for="coordinator-signal">Alerta pendiente</label><select id="coordinator-signal"></select>
+<button id="coordinator-submit" class="button primary" type="submit" disabled>Investigar alerta</button>
+</form>
+</section>
 <section id="case-trace" class="card" hidden aria-labelledby="case-trace-title">
 <div class="card-heading"><div><h2 id="case-trace-title">Origen del comando</h2><p>Una hipótesis de recorrido, contrastada con la fuente original.</p></div><span id="case-trace-state" class="badge amber">Requiere corroboración</span></div>
 <p id="case-trace-hint" class="muted"></p>

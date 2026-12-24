@@ -13,7 +13,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, Field, model_validator
 
 from .contracts import Contract
-from .local_scan import LocalScanReport
+from .local_scan import LocalScanReport, LocalScanSignal
 from .source_review import SourceReview, SourceReviewError, ensure_original_bytes
 
 
@@ -69,6 +69,12 @@ class LineageHypothesis(Contract):
                     "expression_out_of_scope", "control_flow_or_opaque_statement",
                     "function_out_of_scope", "dynamic_arguments", "trace_limit", "argument_missing"]
     steps: list[TraceStep] = Field(min_length=2, max_length=32)
+
+    def ends_at(self, signal: LocalScanSignal) -> bool:
+        sink = self.steps[-1]
+        return (self.signal_fingerprint == signal.fingerprint and sink.symbol == signal.call and
+                all(getattr(sink, key) == getattr(signal, key)
+                    for key in ("line", "column", "end_line", "end_column")))
 
     @model_validator(mode="after")
     def path_shape(self) -> Self:
@@ -203,28 +209,27 @@ def _worker(filename: str, data: dict, model: type[_WorkerModel]) -> _WorkerMode
 
 
 def investigate_argument(report: LocalScanReport, content: bytes,
-                         review: SourceReview | None) -> ArgumentInvestigation:
+                         review: SourceReview | None, *,
+                         signal_fingerprint: str | None = None) -> ArgumentInvestigation:
     original_lineage_bytes(report, content)
+    selected = report.selected_signals(signal_fingerprint)
     require_corroboration(review)
     if (review.source_sha256 != report.source.sha256 or
             [item.signal_fingerprint for item in review.decisions] !=
-            [item.fingerprint for item in report.signals]):
+            [item.fingerprint for item in selected]):
         raise LineageError("lineage_review_required")
     signals = [signal.model_dump(include={"fingerprint", "call", "line", "column",
-                                         "end_line", "end_column"}) for signal in report.signals]
+                                         "end_line", "end_column"}) for signal in selected]
     data = {"source": base64.b64encode(content).decode("ascii"),
                 "sha256": report.source.sha256, "signals": signals}
     proposed = _worker("_lineage_worker.py", data, _Proposals)
-    fingerprints = [signal.fingerprint for signal in report.signals]
+    fingerprints = [signal.fingerprint for signal in selected]
     if (proposed.source_sha256 != report.source.sha256 or
             [item.signal_fingerprint for item in proposed.proposals] != fingerprints or
             sum(len(item.steps) for item in proposed.proposals) > 512):
         raise LineageError("lineage_invalid_output")
-    for proposal, signal in zip(proposed.proposals, report.signals, strict=True):
-        end = proposal.steps[-1]
-        if (end.symbol != signal.call or any(getattr(end, key) != getattr(signal, key)
-                for key in ("line", "column", "end_line", "end_column"))):
-            raise LineageError("lineage_invalid_output")
+    if not all(proposal.ends_at(signal) for proposal, signal in zip(proposed.proposals, selected, strict=True)):
+        raise LineageError("lineage_invalid_output")
     checked = _worker("_lineage_check_worker.py",
                       data | {"proposals": [item.model_dump() for item in proposed.proposals]}, _Checks)
     if (checked.source_sha256 != report.source.sha256 or

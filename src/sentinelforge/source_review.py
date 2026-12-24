@@ -81,19 +81,25 @@ class _WorkerReview(Contract):
     decisions: list[SourceDecision] = Field(min_length=1, max_length=100)
 
 
-def ensure_original_bytes(report: LocalScanReport, content: bytes) -> None:
+def check_source_identity(report: LocalScanReport, content: bytes) -> None:
     if len(content) > MAX_SOURCE_BYTES:
         raise SourceReviewError("source_too_large")
     if report.source is None or hashlib.sha256(content).hexdigest() != report.source.sha256:
         raise SourceReviewError("source_hash_mismatch")
+
+
+def ensure_original_bytes(report: LocalScanReport, content: bytes) -> None:
+    check_source_identity(report, content)
     if report.status != "COMPLETED" or not report.signals:
         raise SourceReviewError("scan_has_no_signals")
 
 
-def review_original_source(report: LocalScanReport, content: bytes) -> SourceReview:
+def review_original_source(report: LocalScanReport, content: bytes, *,
+                           signal_fingerprint: str | None = None) -> SourceReview:
     ensure_original_bytes(report, content)
+    selected = report.selected_signals(signal_fingerprint)
     signals = [signal.model_dump(include={"fingerprint", "call", "line", "column",
-                                         "end_line", "end_column"}) for signal in report.signals]
+                                         "end_line", "end_column"}) for signal in selected]
     wire = json.dumps({"source": base64.b64encode(content).decode("ascii"),
                        "sha256": report.source.sha256, "signals": signals}).encode("ascii")
     try:
@@ -118,7 +124,7 @@ def review_original_source(report: LocalScanReport, content: bytes) -> SourceRev
         checked = _WorkerReview.model_validate(data)
         if (checked.source_sha256 != report.source.sha256 or
                 [item.signal_fingerprint for item in checked.decisions] !=
-                [item.fingerprint for item in report.signals]):
+                [item.fingerprint for item in selected]):
             raise ValueError("review_reference_mismatch")
     except (ValidationError, ValueError, UnicodeError, TypeError, RecursionError) as error:
         if isinstance(error, SourceReviewError):

@@ -80,6 +80,14 @@ class LocalScanReport(Contract):
     errors: list[LocalScanError] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=lambda: list(LIMITATIONS))
 
+    def selected_signals(self, fingerprint: str | None = None) -> list[LocalScanSignal]:
+        if fingerprint is None:
+            return self.signals
+        for signal in self.signals:
+            if signal.fingerprint == fingerprint:
+                return [signal]
+        raise LookupError("scan_signal_not_found")
+
     @model_validator(mode="after")
     def outcome_is_consistent(self) -> Self:
         if self.status == "COMPLETED" and (self.source is None or self.errors):

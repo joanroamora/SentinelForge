@@ -37,6 +37,11 @@
     const canTrace=current&&current.revision===latestRevision&&!current.argument_investigation&&current.source_review?.decisions.every(item=>item.result==='pattern_reproduced');
     el('case-trace-file').disabled=busy||!canTrace;
     el('case-trace-submit').disabled=busy||!canTrace||!traceFile;
+    const canCoordinate=!el('coordinator-form').hidden && current?.revision===latestRevision;
+    const original=el('coordinator-file').files[0];
+    el('coordinator-file').disabled=busy||!canCoordinate;
+    el('coordinator-signal').disabled=busy||!canCoordinate;
+    el('coordinator-submit').disabled=busy||!canCoordinate||!original||original.size>65536;
   }
   async function action(work) { if(busy)return; busy=true;controls();notice('Procesando en el entorno local…'); try {await work();notice('Operación completada.');}catch(error){notice(error instanceof TypeError?'No se pudo conectar con el servidor. Tu borrador se conserva.':error.message,true);}finally{busy=false;controls();} }
   function view(name) {
@@ -107,13 +112,16 @@
     el('case-trace-state').className='badge '+(investigation?'teal':'amber');
     el('case-trace-hint').textContent=historical&&!investigation?'Esta revisión aún no incluye investigación. Abre la última para continuar.':!ready?'Primero corrobora la fuente y sus señales en el paso anterior.':investigation?'Hash original coincidente · '+date(investigation.checked_at)+' · comprobación independiente por paso':'Vuelve a aportar el archivo original. Solo seguimos asignaciones simples dentro de una función.';
     const container=el('case-trace-results');container.replaceChildren();
+    drawTraces(container, investigation?.traces||[]);
+  }
+  function drawTraces(container, traces) {
     const kinds={literal:'Literal',parameter:'Parámetro',call_result:'Resultado de llamada',assignment:'Asignación',sink:'Llamada con shell=True',unknown:'Origen desconocido'};
     const results={steps_reproduced:'Pasos reproducidos',inconclusive:'Inconcluso',not_reproduced:'No reproducido'};
     const stepResults={reproduced:'Paso reproducido',inconclusive:'Sin resolver',not_reproduced:'No reproducido'};
     const reasons={straight_line_bindings:'Se reprodujo la cadena de asignaciones en la fuente original.',callee_not_followed:'El recorrido termina en el resultado de otra llamada; su implementación no se sigue.',binding_out_of_scope:'El nombre no tiene una asignación local que podamos seguir.',expression_out_of_scope:'La expresión queda fuera del alcance de las asignaciones simples.',control_flow_or_opaque_statement:'Una rama, bucle u otra operación impide resolver el recorrido.',function_out_of_scope:'La llamada queda fuera del alcance de una sola función y sus asignaciones simples.',dynamic_arguments:'Los argumentos dinámicos impiden identificar el comando en este alcance.',trace_limit:'Se alcanzó el límite de pasos o sentencias. El origen queda sin resolver.',argument_missing:'No se encontró un argumento de comando explícito.'};
-    for(const [index,trace] of (investigation?.traces||[]).entries()) {
+    for(const trace of traces) {
       const {hypothesis,verification}=trace,card=make('article',undefined,'trace-card'),head=make('div',undefined,'trace-heading');
-      head.append(make('strong','Señal '+(index+1)),make('span',results[verification.result],'badge '+(verification.result==='steps_reproduced'?'teal':'amber')));
+      head.append(make('strong','Línea '+hypothesis.steps.at(-1).line),make('span',results[verification.result],'badge '+(verification.result==='steps_reproduced'?'teal':'amber')));
       const chain=make('ol',undefined,'trace-chain');chain.setAttribute('aria-label','Recorrido del argumento, desde su origen hasta la llamada');
       for(const [position,step] of hypothesis.steps.entries()) {
         const node=make('li',undefined,'trace-node '+(verification.step_results[position]==='reproduced'?'reproduced':'unresolved'));
@@ -125,10 +133,40 @@
       card.append(head,chain,make('p',verification.result==='not_reproduced'?'El comprobador no reprodujo la propuesta. Conservamos la discrepancia para revisión.':reasons[hypothesis.reason],'trace-reason'));container.append(card);
     }
   }
-  function renderCase(item) {
+  function renderCoordinator(progress, historical) {
+    const tasks=el('coordinator-tasks'), selector=el('coordinator-signal');
+    const outcomes={steps_reproduced:'pasos reproducidos',inconclusive:'inconcluso',not_reproduced:'sin reproducir'};
+    tasks.replaceChildren(); selector.replaceChildren();
+    for(const task of progress.tasks) {
+      const where='Línea '+task.line+', columna '+task.column;
+      let result='pendiente';
+      if(task.stage==='pending') {
+        const option=make('option',where);
+        option.value=task.signal_fingerprint;
+        selector.append(option);
+      } else {
+        result=(task.stage==='source_review'?'Patrón · ':'Recorrido · ')+outcomes[task.outcome];
+      }
+      const row=make('li',where+' — '+result);
+      const evidence=current.finding_results?.[task.signal_fingerprint];
+      if(evidence) {
+        const details=make('details');
+        details.append(make('summary','Ver comprobación'));
+        if(evidence.investigation)drawTraces(details,evidence.investigation.traces);
+        else details.append(make('p','Motivo del comprobador: '+evidence.review.decisions[0].reason));
+        row.append(details);
+      }
+      tasks.append(row);
+    }
+    el('case-coordinator').hidden=progress.tasks.length===0;
+    el('coordinator-count').textContent=selector.length+(selector.length===1?' pendiente de ':' pendientes de ')+progress.tasks.length;
+    el('coordinator-form').hidden=historical||selector.length===0;
+  }
+  function renderCase(item, progress) {
     const changed=!current||current.id!==item.id;current=item;
     if(changed){draft=null;reviewFile=null;reviewDraft=null;el('case-review-file').value='';el('case-review-file-info').textContent='Puede tener otro nombre; los bytes deben coincidir con el archivo analizado. Hasta 64 KiB.';for(const id of ['case-actor','case-role','case-text'])el(id).value='';}
     if(changed){traceFile=null;traceDraft=null;el('case-trace-file').value='';el('case-trace-file-info').textContent='Archivo .py de hasta 64 KiB, con los mismos bytes del análisis.';}
+    if(changed)el('coordinator-file').value='';
     el('case-title').textContent=item.report.source.relative_path;el('case-id').textContent=item.id;
     const [label,cls]=states[item.status];el('case-status').textContent=label;el('case-status').className='badge '+cls;
     el('case-version').textContent=`Revisión ${item.revision} de ${latestRevision} · ${date(item.created_at)}`;
@@ -148,11 +186,13 @@
     }
     renderSourceReview(item);
     renderArgumentTrace(item);
+    renderCoordinator(progress, item.revision!==latestRevision);
     el('case-json').textContent=JSON.stringify(item,null,2);view('case');controls();
   }
   async function openCase(id,revision) {
     const result=await request('/v1/local-scans/'+encodeURIComponent(id)+(revision?'?revision='+revision:''));
-    if(!revision)latestRevision=result.revision;renderCase(result);
+    const progress=await request('/v1/local-scans/'+encodeURIComponent(id)+'/coordinator?revision='+result.revision);
+    if(!revision)latestRevision=result.revision;renderCase(result,progress);
   }
   async function route() {
     const [name,id]=location.hash.slice(1).split('/');notice('');
@@ -172,7 +212,7 @@
   el('drop-zone').ondrop=event=>{event.preventDefault();el('drop-zone').classList.remove('dragging');if(!busy)choose(event.dataTransfer.files.length===1?event.dataTransfer.files[0]:null);};
   async function submitFile(file) {
     const result=await request('/v1/local-scans?filename='+encodeURIComponent(file.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
-    latestRevision=result.revision;history.replaceState(null,'','#case/'+result.id);renderCase(result);refreshCounts();
+    history.replaceState(null,'','#case/'+result.id);await openCase(result.id);refreshCounts();
   }
   el('scan-form').onsubmit=event=>{event.preventDefault();if(selected)action(()=>submitFile(selected));};
   for(const [id,enabled] of [['example-positive',true],['example-negative',false]])el(id).onclick=()=>action(()=>submitFile(new File([`# Ejemplo controlado; se analiza sin ejecutar.\nimport subprocess\nsubprocess.run('demo', shell=${enabled?'True':'False'}, check=False)\n`],enabled?'example_shell_enabled.py':'example_shell_disabled.py')));
@@ -184,6 +224,22 @@
     const body={actor:el('case-actor').value,role:el('case-role').value,text:el('case-text').value};if(Object.values(body).some(value=>!value.trim())){notice('Completa autor, rol y contexto con texto visible.',true);return;}
     const fingerprint=JSON.stringify({id:current.id,...body});if(!draft||draft.fingerprint!==fingerprint)draft={id:crypto.randomUUID(),fingerprint};
     const id=current.id;action(async()=>{await request('/v1/local-scans/'+encodeURIComponent(id)+'/answers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,submission_id:draft.id})});await openCase(id);draft=null;for(const key of ['case-actor','case-role','case-text'])el(key).value='';refreshCounts();});
+  };
+  el('coordinator-file').onchange=()=>{
+    const file=el('coordinator-file').files[0];
+    notice(file?.size>65536?'El archivo supera los 64 KiB permitidos.':'',true);
+    controls();
+  };
+  el('coordinator-form').onsubmit=event=>{
+    event.preventDefault();
+    const file=el('coordinator-file').files[0], signal=el('coordinator-signal').value;
+    if(!file||file.size>65536||!signal||current?.revision!==latestRevision)return;
+    const id=current.id;
+    action(async()=>{
+      await request('/v1/local-scans/'+encodeURIComponent(id)+'/coordinator/'+encodeURIComponent(signal),
+                    {method:'PUT',headers:{'Content-Type':'application/octet-stream'},body:file});
+      await openCase(id);
+    });
   };
   el('case-review-file').onchange=event=>{
     const file=event.target.files[0];reviewDraft=null;

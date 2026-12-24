@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, Field, model_serializer, model_validator
 
 from .argument_lineage import ArgumentInvestigation, require_corroboration
 from .contracts import Contract, HumanStatement
+from .coordination import CoordinatorState, FindingResult, FindingTask
 from .local_scan import LocalScanReport
 from .monitor import MonitorAnswerRequest, MonitorConflictError
 from .source_review import SourceReview
@@ -24,7 +25,7 @@ class ScanContextQuestion(Contract):
 
 
 class ScanCase(Contract):
-    schema_version: Literal["1.0", "1.1", "1.2"] = "1.0"
+    schema_version: Literal["1.0", "1.1", "1.2", "1.3"] = "1.0"
     report_type: Literal["local_scan_case"] = "local_scan_case"
     is_demo: Literal[False] = False
     id: str = Field(pattern=r"^scan-[0-9a-f]{64}$")
@@ -36,22 +37,25 @@ class ScanCase(Contract):
     human_statements: list[HumanStatement] = Field(default_factory=list, max_length=1)
     source_review: SourceReview | None = None
     argument_investigation: ArgumentInvestigation | None = None
+    finding_results: dict[str, FindingResult] = Field(default_factory=dict, max_length=100)
 
     @model_serializer(mode="wrap")
     def versioned_payload(self, handler):
         data = handler(self)
         if self.schema_version == "1.0":
             data.pop("source_review", None)
-        if self.schema_version != "1.2":
+        if self.schema_version in ("1.0", "1.1"):
             data.pop("argument_investigation", None)
+        if self.schema_version != "1.3":
+            data.pop("finding_results", None)
         return data
 
     @model_validator(mode="after")
     def case_matches_observation(self) -> Self:
-        if (self.source_review is None) != (self.schema_version == "1.0"):
-            raise ValueError("scan_case_review_version_mismatch")
-        if (self.argument_investigation is not None) != (self.schema_version == "1.2"):
-            raise ValueError("scan_case_investigation_version_mismatch")
+        version = ("1.3" if self.finding_results else "1.2" if self.argument_investigation
+                   else "1.1" if self.source_review else "1.0")
+        if self.schema_version != version:
+            raise ValueError("scan_case_evidence_version_mismatch")
         if self.report.scan_fingerprint is None or self.id != "scan-" + self.report.scan_fingerprint:
             raise ValueError("scan_case_identity_mismatch")
         expected = ("ERROR" if self.report.status == "ERROR" else
@@ -80,11 +84,36 @@ class ScanCase(Contract):
                     [item.fingerprint for item in self.report.signals]):
                 raise ValueError("scan_case_investigation_reference_mismatch")
             for trace, signal in zip(investigation.traces, self.report.signals, strict=True):
-                sink = trace.hypothesis.steps[-1]
-                if sink.symbol != signal.call or any(getattr(sink, key) != getattr(signal, key)
-                        for key in ("line", "column", "end_line", "end_column")):
+                if not trace.hypothesis.ends_at(signal):
                     raise ValueError("scan_case_investigation_sink_mismatch")
+        signals = {signal.fingerprint: signal for signal in self.report.signals}
+        for fingerprint, result in self.finding_results.items():
+            signal = signals.get(fingerprint)
+            if (signal is None or result.review.source_sha256 != signal.source_sha256 or
+                    result.review.decisions[0].signal_fingerprint != fingerprint):
+                raise ValueError("scan_case_finding_reference_mismatch")
+            if result.investigation is not None and not result.investigation.traces[0].hypothesis.ends_at(signal):
+                raise ValueError("scan_case_investigation_sink_mismatch")
         return self
+
+    def coordinator_state(self) -> CoordinatorState:
+        tasks = []
+        for index, signal in enumerate(self.report.signals):
+            decision = self.source_review.decisions[index] if self.source_review else None
+            trace = self.argument_investigation.traces[index] if self.argument_investigation else None
+            saved = self.finding_results.get(signal.fingerprint)
+            if saved is not None:
+                decision = saved.review.decisions[0]
+                trace = saved.investigation.traces[0] if saved.investigation else None
+            task = FindingTask(signal_fingerprint=signal.fingerprint, line=signal.line,
+                               column=signal.column, stage="pending")
+            if trace:
+                task.stage, task.outcome = "argument_trace", trace.verification.result
+            elif decision and decision.result != "pattern_reproduced":
+                task.stage, task.outcome = "source_review", decision.result
+            tasks.append(task)
+        return CoordinatorState(analysis_id=self.id, revision=self.revision,
+                                scan_status=self.report.status, tasks=tasks)
 
 
 class ScanAnswerReceipt(Contract):

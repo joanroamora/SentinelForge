@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from . import __version__
 from .argument_lineage import ArgumentInvestigationReceipt, LineageError
 from .contracts import AnalysisReport, DemoRevisionRequest, ReportRevision
+from .coordination import CoordinatorState
 from .local_source import MAX_SOURCE_BYTES, LocalSourceError, normalize_source_label
 from .monitor import (
     MonitorAnswerReceipt,
@@ -89,6 +90,25 @@ def create_app(
             except LookupError as error:
                 raise HTTPException(status_code=404, detail="local_scan_not_found") from error
             except LineageError as error:
+                raise HTTPException(status_code=error.http_status, detail=str(error)) from error
+
+    @app.get("/v1/local-scans/{analysis_id}/coordinator", response_model=CoordinatorState)
+    def coordinator_state(analysis_id: str, revision: int | None = Query(default=None, ge=1)) -> CoordinatorState:
+        try:
+            return app.state.analysis_service.get_coordinator(analysis_id, revision)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=error.args[0]) from error
+
+    @app.put("/v1/local-scans/{analysis_id}/coordinator/{signal_fingerprint}", response_model=CoordinatorState)
+    async def coordinate_finding(analysis_id: str, request: Request,
+                                 signal_fingerprint: str = PathParameter(pattern=r"^[0-9a-f]{64}$")) -> CoordinatorState:
+        async with artifact_input(request) as content:
+            try:
+                return await run_in_threadpool(app.state.analysis_service.coordinate_source,
+                                               analysis_id, content, signal_fingerprint)
+            except LookupError as error:
+                raise HTTPException(status_code=404, detail=error.args[0]) from error
+            except (SourceReviewError, LineageError) as error:
                 raise HTTPException(status_code=error.http_status, detail=str(error)) from error
 
     @app.get("/v1/local-scans", response_model=list[ScanCase])

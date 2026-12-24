@@ -11,6 +11,7 @@ from .argument_lineage import (
     require_corroboration,
 )
 from .contracts import Analysis, AnalysisReport, Evidence, Finding, HumanStatement, ReportRevision
+from .coordination import CoordinatorState, investigate_finding
 from .demo_fixture import (
     EVIDENCE_DESCRIPTION,
     EVIDENCE_ID,
@@ -35,6 +36,7 @@ from .simulation import DemoFixtureId, SimulationStartRequest, SimulationTrace
 from .source_review import (
     SourceReviewError,
     SourceReviewReceipt,
+    check_source_identity,
     ensure_original_bytes,
     review_original_source,
 )
@@ -74,6 +76,43 @@ class AnalysisService:
 
     def answer_local_scan(self, analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:
         return self._repository.answer_local_scan(analysis_id, request)
+
+    def get_coordinator(self, analysis_id: str, revision: int | None = None) -> CoordinatorState:
+        case = self.get_local_scan(analysis_id, revision)
+        if case is None:
+            raise LookupError("local_scan_not_found")
+        return case.coordinator_state()
+
+    def coordinate_source(self, analysis_id: str, content: bytes,
+                          signal_fingerprint: str | None = None) -> CoordinatorState:
+        case = self.get_local_scan(analysis_id)
+        if case is None:
+            raise LookupError("local_scan_not_found")
+        check_source_identity(case.report, content)
+        selected = case.report.selected_signals(signal_fingerprint)
+        pending = {task.signal_fingerprint for task in case.coordinator_state().tasks
+                   if task.stage == "pending"}
+        errors = {}
+        for signal in selected:
+            fingerprint = signal.fingerprint
+            if fingerprint not in pending:
+                continue
+            try:
+                result = investigate_finding(case.report, content, fingerprint, case.source_review)
+            except (SourceReviewError, LineageError) as error:
+                if signal_fingerprint is not None:
+                    raise
+                errors[fingerprint] = str(error)
+                continue
+            case = self._repository.save_finding_result(analysis_id, fingerprint, result)
+        state = self.get_coordinator(analysis_id)
+        state.errors = errors
+        return state
+
+    def coordinate_local_file(self, analysis_id: str, relative_path: str,
+                              signal_fingerprint: str | None = None, *, root: Path | None = None) -> CoordinatorState:
+        _, content = load_local_source(Path.cwd() if root is None else root, relative_path)
+        return self.coordinate_source(analysis_id, content, signal_fingerprint)
 
     def trace_source_bytes(self, analysis_id: str, content: bytes,
                            submission_id: UUID) -> ArgumentInvestigationReceipt:

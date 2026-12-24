@@ -88,6 +88,20 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         term.print(Panel(table, title="Expedientes guardados · esta página", border_style="#24465c"))
         if not data:
             term.print(" No hay expedientes. Empieza con: sentinelforge scan archivo.py")
+    elif isinstance(data, dict) and data.get("report_type") == "finding_coordination":
+        table = Table(box=box.SIMPLE, expand=True)
+        for column in ("Línea", "Huella de alerta", "Etapa", "Resultado"):
+            table.add_column(column, overflow="fold")
+        stages = {"pending": "Pendiente", "source_review": "Patrón", "argument_trace": "Recorrido"}
+        outcomes = {"steps_reproduced": "Pasos reproducidos", "inconclusive": "Inconcluso",
+                    "not_reproduced": "Sin reproducir"}
+        for task in data["tasks"]:
+            fingerprint = task["signal_fingerprint"]
+            table.add_row(f"{task['line']}:{task['column']}", fingerprint, stages[task["stage"]],
+                          data["errors"].get(fingerprint) or outcomes.get(task["outcome"], "—"))
+        term.print(Panel(table, title=f"Coordinador de alertas · revisión {data['revision']}"))
+        if not data["tasks"]:
+            term.print("Inspección con error." if data["scan_status"] == "ERROR" else "Sin alertas para coordinar.")
     elif isinstance(data, dict) and data.get("report_type") == "static_evaluation":
         percent = lambda value: "n/a" if value is None else f"{value:.1%}"
         milliseconds = lambda value: "n/a" if value is None else f"{value:.1f} ms"

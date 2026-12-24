@@ -134,6 +134,26 @@ def scan_report(analysis_id: str, revision: Annotated[int | None, typer.Option(m
 
 
 @app.command()
+def scan_coordinator(analysis_id: str,
+                     file: Annotated[str | None, typer.Argument(help="Archivo original para reanudar.")] = None,
+                     signal: Annotated[str | None, typer.Option(help="Procesa solo esta huella de señal.")] = None,
+                     output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto) -> None:
+    """Consulta las tareas. Con el archivo original, procesa las alertas pendientes."""
+    if signal is not None and file is None:
+        raise typer.BadParameter("--signal requiere el archivo original.")
+    service = AnalysisService()
+    try:
+        state = (service.get_coordinator(analysis_id) if file is None else
+                 service.coordinate_local_file(analysis_id, file, signal))
+    except (LookupError, LocalSourceError, SourceReviewError, LineageError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(state, output)
+    if state.errors or state.scan_status == "ERROR":
+        raise typer.Exit(code=2)
+
+
+@app.command()
 def scan_verify(analysis_id: str, file: str, submission_id: Annotated[UUID, typer.Option()],
                 output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto) -> None:
     """Corrobora señales con bytes cuyo hash coincide con el original; no ejecuta el archivo."""
