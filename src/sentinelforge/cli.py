@@ -10,6 +10,10 @@ from pydantic import ValidationError
 from .argument_lineage import LineageError
 from .evaluation import EvaluationError
 from .evaluation_contracts import BuiltinCorpus
+from .investigator import ArgumentForm, InvestigationError
+from .investigator_examples import InvestigationExample, investigate_example
+from .llm import LLMError
+from .llm.demo import demo_harness, run_demo
 from .local_source import LocalSourceError
 from .monitor import MonitorAnswerRequest, MonitorConflictError
 from .service import AnalysisService
@@ -17,6 +21,8 @@ from .simulation import DemoFixtureId
 from .source_review import SourceReviewError
 from .terminal import OUTPUT_FORMAT, OutputFormat, console, emit, human_output
 from .terminal_logo import ANIMATION_ENABLED, show_logo
+from .verification_examples import verify_example
+from .verifier import VerificationError
 from .workflow import WorkflowConflictError
 
 app = typer.Typer(help="Demo y análisis estático local acotado de SentinelForge.",
@@ -50,6 +56,74 @@ def logo(seconds: Annotated[float, typer.Option(min=0.1, max=30)] = 6,
     except KeyboardInterrupt as error:
         raise typer.Exit(code=130) from error
     term.print(" SENTINELFORGE / LOCAL WORKSPACE", style="bold cyan")
+
+
+@app.command()
+def llm_status(
+    provider: Annotated[str | None, typer.Option(help="Proveedor registrado, por ejemplo gemini.")] = None,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Consulta la configuración local sin llamar al proveedor ni mostrar la clave."""
+    try:
+        result = demo_harness(provider).status()
+    except LLMError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+
+
+@app.command()
+def llm_demo(
+    provider: Annotated[str | None, typer.Option(help="Proveedor registrado, por ejemplo gemini.")] = None,
+    allow_external: Annotated[bool, typer.Option(
+        "--allow-external", help="Autoriza enviar solo la demo sintética al proveedor configurado."
+    )] = False,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Prueba el proveedor con datos sintéticos sin consultar expedientes."""
+    try:
+        result = run_demo(provider, allow_external=allow_external)
+    except LLMError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+
+
+@app.command("investigate-example")
+def investigate_example_cli(
+    example: InvestigationExample,
+    provider: Annotated[str, typer.Option(help="Usa mock sin conexión o selecciona gemini.")] = "mock",
+    with_premise: Annotated[bool, typer.Option("--with-premise", help="Solicita una premisa verificable (v2).")] = False,
+    allow_external: Annotated[bool, typer.Option(
+        "--allow-external", help="Autoriza enviar las categorías del trazado sintético."
+    )] = False,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Pide una hipótesis y una pregunta para un recorrido sintético inconcluso."""
+    try:
+        result = investigate_example(example, provider=provider, allow_external=allow_external,
+                                     with_premise=with_premise)
+    except (EvaluationError, SourceReviewError, LineageError, InvestigationError, LLMError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+
+
+@app.command("verify-example")
+def verify_example_cli(
+    example: InvestigationExample,
+    receipt: Annotated[str | None, typer.Option(help="JSON relativo a .local/investigator/.")] = None,
+    check: Annotated[ArgumentForm | None, typer.Option(help="Premisa a contrastar solo para recibos v1.")] = None,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Contrasta una premisa con el ejemplo original. Sin conexión ni cambios en expedientes."""
+    try:
+        result = verify_example(example, receipt=receipt, check=check)
+    except (EvaluationError, SourceReviewError, LineageError, InvestigationError,
+            VerificationError, LLMError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
 
 
 @app.command()

@@ -6,6 +6,10 @@
 El coordinador local guarda el progreso por alerta. Al reabrir el expediente con
 el archivo original puedes continuar los pendientes desde la terminal, la web o la API.
 
+El [módulo LLM](docs/28_MODULO_LLM.md) permite probar una pregunta de contexto
+con un simulador local o con Gemini. El acceso externo viene desactivado.
+Los escaneos y los expedientes siguen funcionando sin claves.
+
 La evaluación local añade 28 casos sintéticos etiquetados y métricas separadas de detección/localización/trazado. El motor 1.8 reconoce imports en bloques `if True` de módulo formados solo por imports y sin `else`, además de hasta ocho capturas encadenadas, las anotaciones admitidas y los ámbitos independientes ya soportados. Con corroboración y trazado acotado del argumento, localiza 19/19 señales y sus 19 recorridos coinciden con las referencias, incluidos 4 inconclusos. Las etiquetas son de desarrollo, sin auditoría independiente; no miden seguridad general.
 
 El evaluador 1.1 permite elegir ese corpus `baseline` o un [desafío separado de 20 casos](docs/19_CORPUS_DE_DESAFIO.md): `evaluate --corpus challenge` localiza 13/13 señales y sus recorridos coinciden con las referencias con el motor 1.8, frente a 12/13 en 1.7. Ambos corpus conservan etiquetas y hash; resolverlos no acredita cobertura en proyectos reales. La [capa de imports constantes](docs/24_IMPORTS_CONSTANTES_DE_MODULO.md) explica la comparación, el rechazo de imports competidores y las fronteras del trazado que se conservan.
@@ -65,6 +69,10 @@ Un flujo vertical demostrable: un proyecto Python de prueba es recibido por CLI 
 - [Referencias externas locales y procedencia declarada](docs/26_REFERENCIAS_EXTERNAS.md)
 - [Probar el paquete instalable en un entorno limpio](docs/27_VALIDACION_DEL_PAQUETE.md)
 - [Coordinador por alerta y recuperación del trabajo](docs/adr/0023-coordinador-por-alerta.md)
+- [Módulo LLM, configuración y demo de Gemini](docs/28_MODULO_LLM.md)
+- [ADR 0024 · Proveedores LLM y autorización de salida](docs/adr/0024-proveedores-llm.md)
+- [ADR 0025 · Primer investigador de contexto por alerta](docs/adr/0025-investigador-de-contexto.md)
+- [ADR 0026 · Verificador independiente de premisas](docs/adr/0026-verificador-de-premisas.md)
 - [ADR 0021: referencias externas locales](docs/adr/0021-referencias-externas-locales.md)
 - [ADR 0020: validación local y evidencia](docs/adr/0020-validacion-local-y-evidencia.md)
 - [ADR 0019: imports constantes de módulo](docs/adr/0019-imports-constantes-de-modulo.md)
@@ -142,6 +150,52 @@ un proceso nuevo. Al repetirla con los mismos bytes se recuperan los resultados
 guardados. El JSON del expediente conserva la evidencia en cada revisión.
 El [diseño y el contrato HTTP](docs/adr/0023-coordinador-por-alerta.md) explican
 qué pasa con un fallo técnico, una señal inconclusa y los expedientes anteriores.
+
+## Probar el módulo LLM sin conexión
+
+Desde la raíz y con la `.venv` existente, estas dos órdenes funcionan sin clave.
+
+```powershell
+.\.venv\Scripts\python.exe -m sentinelforge.cli llm-demo --provider mock --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli llm-status --provider gemini --format json
+```
+
+Para configurar Gemini, guarda `GEMINI_API_KEY` solo en el `.env` local ignorado
+por Git. La [guía del módulo](docs/28_MODULO_LLM.md) explica cómo autorizar una
+prueba sintética, leer la respuesta y añadir otros proveedores.
+
+## Investigar un ejemplo inconcluso paso a paso
+
+El investigador toma el resultado del coordinador y propone una hipótesis,
+el dato que falta y una pregunta. La orden usa un ejemplo sintético del
+corpus local y un simulador por defecto, aunque el `.env` seleccione Gemini.
+
+```powershell
+.\.venv\Scripts\python.exe -m sentinelforge.cli investigate-example call-result --format pretty
+```
+
+Prueba también `branch-inconclusive`, `expression-inconclusive` y
+`module-trace-boundary`. Usa `--format json` para ver el contexto reducido
+y el resultado por separado. La propuesta queda sin verificar y la orden
+no crea expedientes ni modifica el Monitor. El [ADR 0025](docs/adr/0025-investigador-de-contexto.md)
+describe las entradas, los límites y la opción de prueba externa.
+
+## Comprobar una premisa del investigador
+
+Una premisa es una idea que podemos contrastar con el ejemplo original.
+Prueba el caso en el que el simulador supone que otra llamada produjo el valor.
+
+```powershell
+$sf = '.\.venv\Scripts\python.exe'
+& $sf -m sentinelforge.cli investigate-example module-trace-boundary --with-premise --format pretty
+& $sf -m sentinelforge.cli verify-example module-trace-boundary --format pretty
+```
+
+La segunda orden genera la misma propuesta de prueba y la comprueba localmente.
+Encuentra texto literal en la línea 2, columna 16. Esto contradice la premisa.
+El riesgo sigue sin verificar. Para repetir la prueba con una propuesta guardada,
+consulta el [ADR 0026](docs/adr/0026-verificador-de-premisas.md). El verificador
+funciona sin clave y se limita a los cuatro ejemplos sintéticos.
 
 ## Validar la base local antes de integrar cambios
 

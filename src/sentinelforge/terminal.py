@@ -88,6 +88,60 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         term.print(Panel(table, title="Expedientes guardados · esta página", border_style="#24465c"))
         if not data:
             term.print(" No hay expedientes. Empieza con: sentinelforge scan archivo.py")
+    elif isinstance(data, dict) and (data.get("report_type") == "llm_status" or
+            (data.get("report_type") == "llm_run" and data.get("prompt_id") == "context-question.v1")):
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        rows.add_row("Proveedor", safe_text(data["provider"]) + " / " + safe_text(data["model"]))
+        if data["report_type"] == "llm_status":
+            rows.add_row("Clave", {None: "No requiere", True: "Presente", False: "Falta"}[data["key_configured"]])
+            rows.add_row("Estado", {
+                "llm_external_disabled": "Acceso externo desactivado",
+                "llm_api_key_missing": "Falta configurar la clave",
+                None: "Configurado. Requiere --allow-external." if data["external"] else "Listo para uso local",
+            }[data["blocked_reason"]])
+            title = "Configuración LLM · sin conexión al proveedor"
+        else:
+            suggestion = data["output"]
+            rows.add_row("Pregunta", Text(safe_text(suggestion["question"])))
+            rows.add_row("Motivo", Text(safe_text(suggestion["reason"])))
+            rows.add_row("Ejecución", f"{data['elapsed_ms']} ms · {data['attempts']} intento(s)")
+            if data["usage"] and data["usage"]["total_tokens"] is not None:
+                rows.add_row("Tokens", str(data["usage"]["total_tokens"]))
+            title = "Demo sintética · propuesta sin verificar"
+        term.print(Panel(rows, title=title, border_style="cyan"))
+    elif isinstance(data, dict) and data.get("report_type") == "premise_verification":
+        forms = {"literal": "Texto literal directo", "call_result": "Resultado de otra llamada",
+                 "conditional_assignment": "Asignación condicional previa",
+                 "compound_expression": "Operación binaria directa", "unknown": "Sin determinar"}
+        labels = {"supported": "Respaldada", "contradicted": "Contradicha", "inconclusive": "Inconclusa"}
+        origins = {"proposal": "propuesta v2", "explicit_check": "prueba elegida para v1",
+                   "unspecified": "sin premisa en v1"}
+        observed = data["observation"]
+        place = observed["location"]
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        rows.add_row("Premisa", forms[data["premise"]] + " · " + origins[data["premise_source"]])
+        rows.add_row("Fuente", forms[observed["form"]] +
+                     f" · línea {place['line']}, columna {place['column']}")
+        rows.add_row("Resultado", labels[data["result"]])
+        rows.add_row("Alcance", "Solo sintaxis del argumento. El riesgo sigue sin verificar.")
+        term.print(Panel(rows, title="Verificador independiente · ejemplo sintético", border_style="cyan"))
+    elif isinstance(data, dict) and data.get("report_type") == "investigator_proposal":
+        run = data["run"]
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        rows.add_row("Proveedor", safe_text(run["provider"]) + " / " + safe_text(run["model"]))
+        rows.add_row("Recorrido", "Inconcluso · " + data["context"]["reason"])
+        if "premise" in run["output"]:
+            rows.add_row("Premisa", run["output"]["premise"])
+        for label, field in (("Hipótesis", "hypothesis"), ("Falta saber", "missing_context"),
+                             ("Pregunta", "question")):
+            rows.add_row(label, Text(safe_text(run["output"][field])))
+        term.print(Panel(rows, title="Investigador · propuesta sin verificar", border_style="cyan"))
     elif isinstance(data, dict) and data.get("report_type") == "finding_coordination":
         table = Table(box=box.SIMPLE, expand=True)
         for column in ("Línea", "Huella de alerta", "Etapa", "Resultado"):
