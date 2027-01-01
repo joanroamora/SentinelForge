@@ -10,6 +10,7 @@ from .argument_lineage import (
     original_lineage_bytes,
     require_corroboration,
 )
+from .case_agent import AGENT_PROVIDERS, mock_proposal_for_context
 from .contracts import Analysis, AnalysisReport, Evidence, Finding, HumanStatement, ReportRevision
 from .coordination import CoordinatorState, investigate_finding
 from .demo_fixture import (
@@ -27,6 +28,9 @@ from .demo_fixture import (
 from .evaluation import evaluate_corpus, load_builtin_corpus
 from .evaluation_contracts import BuiltinCorpus, EvaluationReport, ExternalEvaluationReceipt
 from .external_evaluation import evaluate_local_corpus
+from .investigator import FindingInvestigator, TraceContext
+from .llm import LLMError, ProviderStatus, configured_harness
+from .llm.demo import demo_harness
 from .local_scan import LocalScanReport, scan_local_file, scan_source_bytes
 from .local_source import load_local_source
 from .monitor import MonitorAnswerReceipt, MonitorAnswerRequest, MonitorQuestion
@@ -40,6 +44,7 @@ from .source_review import (
     ensure_original_bytes,
     review_original_source,
 )
+from .verifier import VerificationAgent, VerificationError
 from .workflow import WorkflowCheckpoint
 
 
@@ -113,6 +118,68 @@ class AnalysisService:
                               signal_fingerprint: str | None = None, *, root: Path | None = None) -> CoordinatorState:
         _, content = load_local_source(Path.cwd() if root is None else root, relative_path)
         return self.coordinate_source(analysis_id, content, signal_fingerprint)
+
+    def get_llm_status(self, provider: str | None = None) -> ProviderStatus:
+        """Read local provider configuration without network calls or secret exposure."""
+        return demo_harness(provider).status()
+
+    def investigate_case_finding(
+        self,
+        analysis_id: str,
+        signal_fingerprint: str,
+        *,
+        provider: str = "mock",
+        allow_external: bool = False,
+    ) -> ScanCase:
+        """Propose context and a checkable premise for one inconclusive case finding."""
+        if provider not in AGENT_PROVIDERS:
+            raise LLMError("llm_unknown_provider")
+        case = self.get_local_scan(analysis_id)
+        if case is None:
+            raise LookupError("local_scan_not_found")
+        finding = case.finding_for_signal(signal_fingerprint)
+        context = TraceContext.from_finding(finding)
+        existing = case.agent_assessments.get(signal_fingerprint)
+        if existing is not None and existing.proposal.run.provider == provider:
+            return case
+        harness = configured_harness(mock_proposal_for_context(context), provider)
+        proposal = FindingInvestigator(harness).investigate(
+            finding, allow_external=allow_external, with_premise=True
+        )
+        return self._repository.save_agent_proposal(analysis_id, signal_fingerprint, proposal)
+
+    def verify_case_finding_proposal(
+        self, analysis_id: str, signal_fingerprint: str, content: bytes
+    ) -> ScanCase:
+        """Independently check the saved agent premise against re-supplied original bytes."""
+        case = self.get_local_scan(analysis_id)
+        if case is None:
+            raise LookupError("local_scan_not_found")
+        check_source_identity(case.report, content)
+        if all(item.fingerprint != signal_fingerprint for item in case.report.signals):
+            raise LookupError("scan_signal_not_found")
+        existing = case.agent_assessments.get(signal_fingerprint)
+        if existing is None:
+            raise VerificationError("verification_proposal_required")
+        if existing.verification is not None:
+            return case
+        verification = VerificationAgent().verify(
+            existing.proposal, case.report.source.relative_path, content
+        )
+        return self._repository.save_agent_verification(
+            analysis_id, signal_fingerprint, verification
+        )
+
+    def verify_local_case_finding(
+        self,
+        analysis_id: str,
+        relative_path: str,
+        signal_fingerprint: str,
+        *,
+        root: Path | None = None,
+    ) -> ScanCase:
+        _, content = load_local_source(Path.cwd() if root is None else root, relative_path)
+        return self.verify_case_finding_proposal(analysis_id, signal_fingerprint, content)
 
     def trace_source_bytes(self, analysis_id: str, content: bytes,
                            submission_id: UUID) -> ArgumentInvestigationReceipt:

@@ -228,6 +228,44 @@ def scan_coordinator(analysis_id: str,
 
 
 @app.command()
+def scan_investigate(
+    analysis_id: str,
+    signal: Annotated[str, typer.Option(help="Huella de la alerta con recorrido inconcluso.")],
+    provider: Annotated[str, typer.Option(help="Usa mock sin conexión o selecciona gemini.")] = "mock",
+    allow_external: Annotated[bool, typer.Option(
+        "--allow-external",
+        help="Autoriza enviar solo categorías cerradas del trazado (sin código) al proveedor.",
+    )] = False,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Ejecuta el agente investigador sobre una alerta inconclusa de un expediente guardado."""
+    try:
+        case = AnalysisService().investigate_case_finding(
+            analysis_id, signal, provider=provider, allow_external=allow_external
+        )
+    except (LookupError, InvestigationError, LLMError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(case, output)
+
+
+@app.command()
+def scan_verify_agent(
+    analysis_id: str,
+    file: str,
+    signal: Annotated[str, typer.Option(help="Huella de la alerta con propuesta del agente.")],
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Verifica localmente la premisa del agente contra el AST del archivo original (sin red)."""
+    try:
+        case = AnalysisService().verify_local_case_finding(analysis_id, file, signal)
+    except (LookupError, LocalSourceError, SourceReviewError, VerificationError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(case, output)
+
+
+@app.command()
 def scan_verify(analysis_id: str, file: str, submission_id: Annotated[UUID, typer.Option()],
                 output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto) -> None:
     """Corrobora señales con bytes cuyo hash coincide con el original; no ejecuta el archivo."""

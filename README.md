@@ -73,6 +73,8 @@ Un flujo vertical demostrable: un proyecto Python de prueba es recibido por CLI 
 - [ADR 0024 · Proveedores LLM y autorización de salida](docs/adr/0024-proveedores-llm.md)
 - [ADR 0025 · Primer investigador de contexto por alerta](docs/adr/0025-investigador-de-contexto.md)
 - [ADR 0026 · Verificador independiente de premisas](docs/adr/0026-verificador-de-premisas.md)
+- [ADR 0027 · Informe legible, web simplificada e i18n](docs/adr/0027-informe-claro-web-simplificada-i18n.md)
+- [ADR 0028 · Agente investigador y verificador en expedientes reales](docs/adr/0028-agente-en-expedientes-reales.md)
 - [ADR 0021: referencias externas locales](docs/adr/0021-referencias-externas-locales.md)
 - [ADR 0020: validación local y evidencia](docs/adr/0020-validacion-local-y-evidencia.md)
 - [ADR 0019: imports constantes de módulo](docs/adr/0019-imports-constantes-de-modulo.md)
