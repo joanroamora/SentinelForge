@@ -6,9 +6,11 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field, model_serializer, model_validator
 
-from .argument_lineage import ArgumentInvestigation, require_corroboration
+from .argument_lineage import ArgumentInvestigation, SourceSpan, require_corroboration
+from .case_agent import AgentFindingAssessment
 from .contracts import Contract, HumanStatement
 from .coordination import CoordinatorState, FindingResult, FindingTask
+from .investigator import InvestigationError, TraceContext
 from .local_scan import LocalScanReport
 from .monitor import MonitorAnswerRequest, MonitorConflictError
 from .source_review import SourceReview
@@ -25,7 +27,7 @@ class ScanContextQuestion(Contract):
 
 
 class ScanCase(Contract):
-    schema_version: Literal["1.0", "1.1", "1.2", "1.3"] = "1.0"
+    schema_version: Literal["1.0", "1.1", "1.2", "1.3", "1.4"] = "1.0"
     report_type: Literal["local_scan_case"] = "local_scan_case"
     is_demo: Literal[False] = False
     id: str = Field(pattern=r"^scan-[0-9a-f]{64}$")
@@ -38,6 +40,9 @@ class ScanCase(Contract):
     source_review: SourceReview | None = None
     argument_investigation: ArgumentInvestigation | None = None
     finding_results: dict[str, FindingResult] = Field(default_factory=dict, max_length=100)
+    agent_assessments: dict[str, AgentFindingAssessment] = Field(
+        default_factory=dict, max_length=100
+    )
 
     @model_serializer(mode="wrap")
     def versioned_payload(self, handler):
@@ -46,14 +51,41 @@ class ScanCase(Contract):
             data.pop("source_review", None)
         if self.schema_version in ("1.0", "1.1"):
             data.pop("argument_investigation", None)
-        if self.schema_version != "1.3":
+        if self.schema_version not in ("1.3", "1.4"):
             data.pop("finding_results", None)
+        if self.schema_version != "1.4":
+            data.pop("agent_assessments", None)
         return data
+
+    def finding_for_signal(self, signal_fingerprint: str) -> FindingResult:
+        index = next(
+            (i for i, item in enumerate(self.report.signals) if item.fingerprint == signal_fingerprint),
+            None,
+        )
+        if index is None:
+            raise LookupError("scan_signal_not_found")
+        saved = self.finding_results.get(signal_fingerprint)
+        if saved is not None:
+            return saved
+        if self.source_review is not None and self.argument_investigation is not None:
+            review = self.source_review.model_copy(
+                update={"decisions": [self.source_review.decisions[index]]}
+            )
+            investigation = self.argument_investigation.model_copy(
+                update={"traces": [self.argument_investigation.traces[index]]}
+            )
+            return FindingResult(review=review, investigation=investigation)
+        raise InvestigationError("investigator_trace_required")
 
     @model_validator(mode="after")
     def case_matches_observation(self) -> Self:
-        version = ("1.3" if self.finding_results else "1.2" if self.argument_investigation
-                   else "1.1" if self.source_review else "1.0")
+        version = (
+            "1.4" if self.agent_assessments
+            else "1.3" if self.finding_results
+            else "1.2" if self.argument_investigation
+            else "1.1" if self.source_review
+            else "1.0"
+        )
         if self.schema_version != version:
             raise ValueError("scan_case_evidence_version_mismatch")
         if self.report.scan_fingerprint is None or self.id != "scan-" + self.report.scan_fingerprint:
@@ -94,6 +126,21 @@ class ScanCase(Contract):
                 raise ValueError("scan_case_finding_reference_mismatch")
             if result.investigation is not None and not result.investigation.traces[0].hypothesis.ends_at(signal):
                 raise ValueError("scan_case_investigation_sink_mismatch")
+        for fingerprint, assessment in self.agent_assessments.items():
+            signal = signals.get(fingerprint)
+            if signal is None or assessment.proposal.signal_fingerprint != fingerprint:
+                raise ValueError("scan_case_agent_reference_mismatch")
+            try:
+                expected_context = TraceContext.from_finding(self.finding_for_signal(fingerprint))
+            except (LookupError, InvestigationError):
+                raise ValueError("scan_case_agent_context_mismatch") from None
+            if assessment.proposal.context != expected_context:
+                raise ValueError("scan_case_agent_context_mismatch")
+            if assessment.verification is not None:
+                obs = assessment.verification.observation
+                expected_call = SourceSpan.model_validate(signal, from_attributes=True)
+                if obs.source_sha256 != signal.source_sha256 or obs.call != expected_call:
+                    raise ValueError("scan_case_agent_verification_mismatch")
         return self
 
     def coordinator_state(self) -> CoordinatorState:

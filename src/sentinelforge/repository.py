@@ -17,8 +17,10 @@ from .argument_lineage import (
     LineageError,
     require_corroboration,
 )
+from .case_agent import AgentFindingAssessment, canonical_proposal_sha256
 from .contracts import AnalysisReport, ReportRevision
 from .coordination import FindingResult
+from .investigator import InvestigatorReport
 from .local_scan import LocalScanReport
 from .monitor import (
     MonitorAnswerReceipt,
@@ -32,6 +34,7 @@ from .monitor import (
 from .scan_case import ScanAnswerReceipt, ScanCase, answer_scan_case, new_scan_case
 from .simulation import SimulationTrace, advance_simulation, enrich_demo_report
 from .source_review import SourceReview, SourceReviewError, SourceReviewReceipt
+from .verifier import VerificationError, VerificationReport
 from .workflow import WorkflowCheckpoint, WorkflowConflictError, next_checkpoint
 
 SCHEMA_VERSION = 7
@@ -343,12 +346,83 @@ class SQLiteReportRepository:
             if task.stage != "pending":
                 return case
             payload = case.model_dump()
-            payload.update(schema_version="1.3", revision=case.revision + 1)
+            payload.update(
+                schema_version="1.4" if case.agent_assessments else "1.3",
+                revision=case.revision + 1,
+            )
             payload.setdefault("finding_results", {})[fingerprint] = result.model_dump()
             revised = ScanCase.model_validate(payload)
             self._insert_scan(connection, revised)
             self._append_event(connection, analysis_id, "local_finding_processed",
                                {"signal_fingerprint": fingerprint, "revision": revised.revision})
+            return revised
+
+    def save_agent_proposal(
+        self, analysis_id: str, fingerprint: str, proposal: InvestigatorReport
+    ) -> ScanCase:
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            case = self._read_scan(connection, analysis_id)
+            if case is None:
+                raise LookupError("local_scan_not_found")
+            if all(item.fingerprint != fingerprint for item in case.report.signals):
+                raise LookupError("scan_signal_not_found")
+            existing = case.agent_assessments.get(fingerprint)
+            if existing is not None and existing.proposal.run.provider == proposal.run.provider:
+                return case
+            assessment = AgentFindingAssessment(proposal=proposal, verification=None)
+            payload = case.model_dump()
+            payload.update(schema_version="1.4", revision=case.revision + 1)
+            payload.setdefault("agent_assessments", {})[fingerprint] = assessment.model_dump()
+            revised = ScanCase.model_validate(payload)
+            self._insert_scan(connection, revised)
+            self._append_event(
+                connection, analysis_id, "local_finding_agent_proposed",
+                {
+                    "signal_fingerprint": fingerprint,
+                    "revision": revised.revision,
+                    "provider": proposal.run.provider,
+                    "model": proposal.run.model,
+                    "verification_status": "unverified",
+                },
+            )
+            return revised
+
+    def save_agent_verification(
+        self, analysis_id: str, fingerprint: str, verification: VerificationReport
+    ) -> ScanCase:
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            case = self._read_scan(connection, analysis_id)
+            if case is None:
+                raise LookupError("local_scan_not_found")
+            existing = case.agent_assessments.get(fingerprint)
+            if existing is None:
+                raise VerificationError("verification_proposal_required")
+            if existing.verification is not None:
+                if existing.verification.proposal_sha256 == verification.proposal_sha256:
+                    return case
+                raise VerificationError("verification_proposal_changed")
+            if canonical_proposal_sha256(existing.proposal) != verification.proposal_sha256:
+                raise VerificationError("verification_proposal_changed")
+            assessment = AgentFindingAssessment(
+                proposal=existing.proposal, verification=verification
+            )
+            payload = case.model_dump()
+            payload.update(schema_version="1.4", revision=case.revision + 1)
+            payload.setdefault("agent_assessments", {})[fingerprint] = assessment.model_dump()
+            revised = ScanCase.model_validate(payload)
+            self._insert_scan(connection, revised)
+            self._append_event(
+                connection, analysis_id, "local_finding_agent_verified",
+                {
+                    "signal_fingerprint": fingerprint,
+                    "revision": revised.revision,
+                    "result": verification.result,
+                    "premise": verification.premise.value,
+                    "observed_form": verification.observation.form.value,
+                },
+            )
             return revised
 
     def list_local_scans(self, *, limit: int = 25, offset: int = 0) -> list[ScanCase]:
@@ -429,8 +503,14 @@ class SQLiteReportRepository:
                 if case.argument_investigation is not None:
                     raise LineageError("lineage_already_recorded")
                 payload = case.model_dump()
-                payload.update(schema_version="1.3" if case.finding_results else "1.2", revision=case.revision + 1,
-                               argument_investigation=investigation.model_dump())
+                payload.update(
+                    schema_version=(
+                        "1.4" if case.agent_assessments
+                        else "1.3" if case.finding_results else "1.2"
+                    ),
+                    revision=case.revision + 1,
+                    argument_investigation=investigation.model_dump(),
+                )
                 revised = ScanCase.model_validate(payload)
                 self._insert_scan(connection, revised)
                 receipt = ArgumentInvestigationReceipt(
@@ -471,8 +551,14 @@ class SQLiteReportRepository:
                 if case.source_review is not None:
                     raise SourceReviewError("source_review_already_recorded")
                 payload = case.model_dump()
-                payload.update(schema_version="1.3" if case.finding_results else "1.1", revision=case.revision + 1,
-                               source_review=review.model_dump())
+                payload.update(
+                    schema_version=(
+                        "1.4" if case.agent_assessments
+                        else "1.3" if case.finding_results else "1.1"
+                    ),
+                    revision=case.revision + 1,
+                    source_review=review.model_dump(),
+                )
                 revised = ScanCase.model_validate(payload)
                 self._insert_scan(connection, revised)
                 receipt = SourceReviewReceipt(analysis_id=analysis_id, submission_id=submission_id,

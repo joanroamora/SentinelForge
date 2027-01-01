@@ -17,9 +17,16 @@ def assigns(statement, name):
 
 
 def observe(call, nodes):
-    if (len(call.args) != 1 or len(call.keywords) != 1 or call.keywords[0].arg != "shell"
-            or not isinstance(call.keywords[0].value, ast.Constant)
-            or call.keywords[0].value.value is not True):
+    if len(call.args) != 1 or isinstance(call.args[0], ast.Starred):
+        return "unknown", call
+    if any(kw.arg is None or kw.arg == "args" for kw in call.keywords):
+        return "unknown", call
+    shell_kws = [kw for kw in call.keywords if kw.arg == "shell"]
+    if (
+        len(shell_kws) != 1
+        or not isinstance(shell_kws[0].value, ast.Constant)
+        or shell_kws[0].value.value is not True
+    ):
         return "unknown", call
     argument = call.args[0]
     if isinstance(argument, ast.Constant) and isinstance(argument.value, str):

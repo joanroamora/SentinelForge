@@ -12,7 +12,6 @@ from pydantic import BaseModel
 from rich import box
 from rich.console import Console, Group
 from rich.panel import Panel
-from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
@@ -45,6 +44,100 @@ def safe_text(value: object) -> str:
                    if char in "\n\t" or unicodedata.category(char) not in {"Cc", "Cf", "Cs"})
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     return text.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
+_TRACE_KINDS = {
+    "literal": "Literal (valor omitido)",
+    "parameter": "Parámetro de función",
+    "call_result": "Resultado de llamada (no seguida)",
+    "assignment": "Asignación",
+    "sink": "Llamada con shell=True",
+    "unknown": "Origen desconocido",
+}
+_TRACE_RESULTS = {
+    "steps_reproduced": "Pasos reproducidos",
+    "inconclusive": "Inconcluso",
+    "not_reproduced": "No reproducido",
+}
+_STEP_RESULTS = {
+    "reproduced": "reproducido",
+    "inconclusive": "inconcluso",
+    "not_reproduced": "no reproducido",
+}
+_REVIEW_LABELS = {
+    "pattern_reproduced": "Patrón reproducido",
+    "not_reproduced": "No reproducido",
+    "inconclusive": "Inconcluso",
+}
+_PREMISE_FORMS = {
+    "literal": "Texto literal directo",
+    "call_result": "Resultado de otra llamada",
+    "conditional_assignment": "Asignación condicional previa",
+    "compound_expression": "Operación binaria directa",
+    "unknown": "Sin determinar",
+}
+_VERIFICATION_RESULTS = {
+    "supported": "Respaldada",
+    "contradicted": "Contradicha",
+    "inconclusive": "Inconclusa",
+}
+_AGENT_ELIGIBLE_REASONS = {
+    "callee_not_followed",
+    "control_flow_or_opaque_statement",
+    "expression_out_of_scope",
+    "function_out_of_scope",
+}
+
+
+def _render_trace_tree(term: Console, trace: dict, prefix: str = "") -> None:
+    hypothesis, check = trace["hypothesis"], trace["verification"]
+    header = "Origen del comando · " + _TRACE_RESULTS[check["result"]]
+    if prefix:
+        header = f"{prefix} · {header}"
+    tree = Tree(Text(header, style="bold cyan"))
+    branch = tree
+    for step, result in zip(hypothesis["steps"], check["step_results"], strict=True):
+        label = (
+            _TRACE_KINDS[step["kind"]]
+            + (" · " + safe_text(step["symbol"]) if step["symbol"] else "")
+            + f" · {step['line']}:{step['column']} · {_STEP_RESULTS[result]}"
+        )
+        branch = branch.add(Text(label, style="yellow" if result != "reproduced" else ""))
+    term.print(Panel(tree, subtitle=hypothesis["reason"], border_style="#24465c"))
+
+
+def _signal_progress(data: dict) -> tuple[dict[str, str], int]:
+    report = data.get("report", data)
+    signals = report.get("signals", [])
+    source_review = data.get("source_review")
+    investigation = data.get("argument_investigation")
+    finding_results = data.get("finding_results") or {}
+    statuses: dict[str, str] = {}
+    completed = 0
+    for index, signal in enumerate(signals):
+        fingerprint = signal["fingerprint"]
+        saved = finding_results.get(fingerprint)
+        decision = (
+            saved["review"]["decisions"][0]
+            if saved is not None
+            else (source_review["decisions"][index] if source_review else None)
+        )
+        trace = (
+            saved["investigation"]["traces"][0]
+            if saved is not None and saved.get("investigation")
+            else (investigation["traces"][index] if investigation else None)
+        )
+        if trace is not None:
+            statuses[fingerprint] = _TRACE_RESULTS[trace["verification"]["result"]]
+            completed += 1
+        elif decision is not None and decision["result"] != "pattern_reproduced":
+            statuses[fingerprint] = _REVIEW_LABELS[decision["result"]]
+            completed += 1
+        elif decision is not None:
+            statuses[fingerprint] = "Patrón corroborado · falta trazado"
+        else:
+            statuses[fingerprint] = "Pendiente de comprobar"
+    return statuses, completed
 
 
 def payload(value):
@@ -143,6 +236,14 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
             rows.add_row(label, Text(safe_text(run["output"][field])))
         term.print(Panel(rows, title="Investigador · propuesta sin verificar", border_style="cyan"))
     elif isinstance(data, dict) and data.get("report_type") == "finding_coordination":
+        total = len(data["tasks"])
+        done = sum(task["stage"] != "pending" for task in data["tasks"])
+        summary = Table.grid(padding=(0, 3))
+        summary.add_column(style="dim")
+        summary.add_column(overflow="fold")
+        summary.add_row("Expediente", data["analysis_id"])
+        summary.add_row("Revisión", str(data["revision"]))
+        summary.add_row("Progreso", f"{done} de {total} alertas procesadas")
         table = Table(box=box.SIMPLE, expand=True)
         for column in ("Línea", "Huella de alerta", "Etapa", "Resultado"):
             table.add_column(column, overflow="fold")
@@ -152,10 +253,16 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         for task in data["tasks"]:
             fingerprint = task["signal_fingerprint"]
             table.add_row(f"{task['line']}:{task['column']}", fingerprint, stages[task["stage"]],
-                          data["errors"].get(fingerprint) or outcomes.get(task["outcome"], "—"))
-        term.print(Panel(table, title=f"Coordinador de alertas · revisión {data['revision']}"))
+                          data["errors"].get(fingerprint) or outcomes.get(task["outcome"], "-"))
+        term.print(Panel(Group(summary, table),
+                         title=f"Coordinador de alertas · revisión {data['revision']}",
+                         border_style="cyan"))
         if not data["tasks"]:
-            term.print("Inspección con error." if data["scan_status"] == "ERROR" else "Sin alertas para coordinar.")
+            term.print("Inspección con error." if data["scan_status"] == "ERROR"
+                       else "Sin alertas para coordinar.")
+        else:
+            term.print(Text(" Consulta el detalle completo con: sentinelforge scan-report "
+                            + data["analysis_id"] + " --format pretty", style="dim"))
     elif isinstance(data, dict) and data.get("report_type") == "static_evaluation":
         percent = lambda value: "n/a" if value is None else f"{value:.1%}"
         milliseconds = lambda value: "n/a" if value is None else f"{value:.1f} ms"
@@ -202,66 +309,169 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
     elif isinstance(data, dict) and data.get("report_type") in {"local_scan_case", "local_python_scan"}:
         report = data.get("report", data)
         source = report["source"]
+        signals = report["signals"]
         state = data["status"]
-        style = "red" if state == "ERROR" else "yellow" if report["signals"] else "cyan"
-        info = Table.grid(padding=(0, 3)); info.add_column(style="dim"); info.add_column(overflow="fold")
+        style = "red" if state == "ERROR" else "yellow" if signals else "cyan"
+        if state == "ERROR":
+            state_detail = "ERROR (inspección interrumpida por fallo técnico)"
+        elif signals:
+            state_detail = f"{state} ({len(signals)} señal(es) detectada(s); pendiente de revisión)"
+        else:
+            state_detail = "COMPLETED (sin coincidencias en esta regla; no garantiza seguridad)"
+        statuses, completed = _signal_progress(data)
+        info = Table.grid(padding=(0, 3))
+        info.add_column(style="dim")
+        info.add_column(overflow="fold")
         info.add_row("Archivo", safe_text(source["relative_path"]) if source else "Entrada rechazada")
-        info.add_row("Estado", Text(state, style=style))
-        info.add_row("Alcance", "1 archivo · SF-PY-001 · sin ejecución")
-        info.add_row("Señales", str(len(report["signals"])))
+        info.add_row("Estado", Text(state_detail, style=style))
+        info.add_row(
+            "Motor",
+            f"{report['detector']} v{report['detector_version']} · Python {report['python_version']}",
+        )
+        info.add_row(
+            "Reglas evaluadas",
+            ", ".join(report["rules"])
+            + " (shell=True literal en subprocess.run/Popen/call/check_call/check_output)",
+        )
+        info.add_row("Modo", "Solo lectura AST · sin ejecución de código · sin envío a LLM")
+        info.add_row(
+            "Señales",
+            f"{len(signals)} sin verificar" if signals else "0 coincidencias en SF-PY-001",
+        )
+        if data.get("report_type") == "local_scan_case" and signals:
+            q_status = (
+                "Pendiente"
+                if data.get("question") and data["question"]["status"] == "pending"
+                else "Recibido (sin verificar)"
+            )
+            info.add_row(
+                "Progreso",
+                f"Comprobación por alerta: {completed}/{len(signals)} · Contexto humano: {q_status}",
+            )
         if source:
-            info.add_row("Tamaño", f"{source['size_bytes']:,} bytes / 65,536 máximo")
+            pct = source["size_bytes"] / 65536 * 100
+            info.add_row("Tamaño", f"{source['size_bytes']:,} bytes / 65,536 máximo ({pct:.1f}%)")
             info.add_row("SHA-256", source["sha256"])
         if data.get("id"):
             info.add_row("Expediente", data["id"])
             info.add_row("Revisión", str(data["revision"]))
-        term.print(Panel(info, title="Análisis estático local", border_style=style, padding=(1, 2)))
-        if source:
-            term.print(Panel(Group(Text("Uso del límite de entrada · bytes", style="dim"),
-                                   ProgressBar(total=65536, completed=source["size_bytes"],
-                                               width=44, complete_style="cyan")),
-                             border_style="#24465c"))
-        table = Table(box=box.SIMPLE_HEAVY, expand=True, header_style="bold cyan")
-        for column in ("Regla", "Llamada", "Ubicación", "Verificación"):
-            table.add_column(column)
-        for signal in report["signals"]:
-            table.add_row(signal["rule_id"], signal["call"],
-                          f"{signal['line']}:{signal['column']} -> {signal['end_line']}:{signal['end_column']}",
-                          Text("sin verificar", style="yellow"))
-        if report["signals"]:
-            term.print(table)
+        term.print(
+            Panel(info, title="Informe de inspección · qué se revisó", border_style=style, padding=(1, 2))
+        )
+        if signals:
+            items = []
+            for idx, signal in enumerate(signals, start=1):
+                progress = statuses.get(signal["fingerprint"], "Pendiente")
+                loc = f"línea {signal['line']}:{signal['column']} -> {signal['end_line']}:{signal['end_column']}"
+                header = Text(f"[{idx}] {signal['rule_id']} · {signal['call']} · {loc}", style="bold")
+                meta = Text(
+                    f"    Huella: {signal['fingerprint'][:12]} · Comprobación: {progress} · Riesgo: sin verificar",
+                    style="cyan" if progress == "Pasos reproducidos" else "yellow",
+                )
+                detail = Text("    Detalle: " + safe_text(signal["message"]), style="dim")
+                items.extend([header, meta, detail])
+                if idx < len(signals):
+                    items.append(Text(""))
+            term.print(
+                Panel(Group(*items), title="Hallazgos observados · riesgo sin verificar", border_style="yellow")
+            )
+        elif state != "ERROR":
+            empty_lines = [
+                Text("Se revisó el AST de este archivo buscando shell=True literal en llamadas reconocidas a subprocess."),
+                Text("No se encontraron coincidencias para SF-PY-001.", style="bold cyan"),
+                Text("Esto NO revisa dependencias, secretos, otros archivos ni garantiza seguridad general.", style="dim"),
+            ]
+            term.print(Panel(Group(*empty_lines), title="Sin coincidencias en SF-PY-001", border_style="cyan"))
+        if data.get("finding_results"):
+            finding_results = data["finding_results"]
+            for signal in signals:
+                evidence = finding_results.get(signal["fingerprint"])
+                if not evidence:
+                    continue
+                decision = evidence["review"]["decisions"][0]
+                prefix = f"Línea {signal['line']}:{signal['column']} ({signal['fingerprint'][:12]})"
+                if evidence.get("investigation"):
+                    for trace in evidence["investigation"]["traces"]:
+                        _render_trace_tree(term, trace, prefix=prefix)
+                else:
+                    row = Table.grid(padding=(0, 3))
+                    row.add_column(style="dim")
+                    row.add_column(overflow="fold")
+                    row.add_row("Corroboración", _REVIEW_LABELS[decision["result"]])
+                    row.add_row("Motivo", decision["reason"])
+                    term.print(Panel(row, title=f"Evidencia por alerta · {prefix}", border_style="cyan"))
+            term.print(
+                Text(" Evidencia guardada por alerta. El riesgo sigue sin verificar.", style="dim")
+            )
         if data.get("source_review"):
             review = data["source_review"]
-            labels = {"pattern_reproduced": "Patrón reproducido", "not_reproduced": "No reproducido",
-                      "inconclusive": "Inconcluso"}
             checked = Table(box=box.SIMPLE_HEAVY, header_style="bold cyan", expand=True)
             for column in ("Señal", "Corroboración", "Motivo"):
                 checked.add_column(column, overflow="fold")
             for decision in review["decisions"]:
-                checked.add_row(decision["signal_fingerprint"][:12], labels[decision["result"]],
+                checked.add_row(decision["signal_fingerprint"][:12], _REVIEW_LABELS[decision["result"]],
                                 decision["reason"])
             term.print(Panel(checked, title="Fuente original · hash coincidente", border_style="cyan"))
             term.print(Text(" Solo patrón estático. Riesgo y declaraciones humanas sin verificar.", style="dim"))
         if data.get("argument_investigation"):
-            kinds = {"literal": "Literal (valor omitido)", "parameter": "Parámetro de función",
-                     "call_result": "Resultado de llamada (no seguida)", "assignment": "Asignación",
-                     "sink": "Llamada con shell=True", "unknown": "Origen desconocido"}
-            results = {"steps_reproduced": "Pasos reproducidos", "inconclusive": "Inconcluso",
-                       "not_reproduced": "No reproducido"}
             investigation = data["argument_investigation"]
             for trace in investigation["traces"]:
-                hypothesis, check = trace["hypothesis"], trace["verification"]
-                tree = Tree(Text("Origen del comando · " + results[check["result"]], style="bold cyan"))
-                branch = tree
-                for step, result in zip(hypothesis["steps"], check["step_results"], strict=True):
-                    label = (kinds[step["kind"]] + (" · " + safe_text(step["symbol"]) if step["symbol"] else "") +
-                             f" · {step['line']}:{step['column']} · " +
-                             {"reproduced": "reproducido", "inconclusive": "inconcluso",
-                              "not_reproduced": "no reproducido"}[result])
-                    branch = branch.add(Text(label, style="yellow" if result != "reproduced" else ""))
-                term.print(Panel(tree, subtitle=hypothesis["reason"], border_style="#24465c"))
+                _render_trace_tree(term, trace)
             term.print(Text(" Una función, asignaciones simples. No demuestra entrada externa ni explotabilidad.",
                             style="dim"))
+        if data.get("agent_assessments"):
+            assessments = data["agent_assessments"]
+            for signal in signals:
+                assessment = assessments.get(signal["fingerprint"])
+                if not assessment:
+                    continue
+                proposal = assessment["proposal"]
+                run = proposal["run"]
+                out = run["output"]
+                rows = Table.grid(padding=(0, 3))
+                rows.add_column(style="dim")
+                rows.add_column(overflow="fold")
+                rows.add_row(
+                    "Alerta",
+                    f"Línea {signal['line']}:{signal['column']} ({signal['fingerprint'][:12]})",
+                )
+                usage = run.get("usage")
+                tok = (
+                    f" · {usage['total_tokens']} tokens"
+                    if usage and usage.get("total_tokens") is not None
+                    else ""
+                )
+                rows.add_row(
+                    "Proveedor",
+                    f"{safe_text(run['provider'])} / {safe_text(run['model'])} · "
+                    f"{run['elapsed_ms']} ms{tok}",
+                )
+                rows.add_row(
+                    "Contexto enviado",
+                    f"Solo categorías cerradas ({proposal['context']['reason']}) · sin código fuente",
+                )
+                rows.add_row("Premisa", _PREMISE_FORMS[out["premise"]])
+                rows.add_row("Hipótesis", Text(safe_text(out["hypothesis"])))
+                rows.add_row("Falta saber", Text(safe_text(out["missing_context"])))
+                rows.add_row("Pregunta", Text(safe_text(out["question"])))
+                ver = assessment.get("verification")
+                if ver:
+                    obs = ver["observation"]
+                    place = obs["location"]
+                    rows.add_row(
+                        "Verificador AST",
+                        f"{_VERIFICATION_RESULTS[ver['result']]} · observado: "
+                        f"{_PREMISE_FORMS[obs['form']]} (línea {place['line']}:{place['column']}) "
+                        "· riesgo sin verificar",
+                    )
+                else:
+                    rows.add_row(
+                        "Verificador AST",
+                        "Pendiente de verificación local (usa scan-verify-agent)",
+                    )
+                term.print(
+                    Panel(rows, title="Agente IA · propuesta sin verificar", border_style="#8270c4")
+                )
         for error in report["errors"]:
             term.print(Panel(Text(error["code"] + "\n" + error["message"]), border_style="red"))
         if data.get("question"):
@@ -272,8 +482,76 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
                               Text(safe_text(statement["actor"] + " · " + statement["role"]) +
                                    " · unverified", style="dim")])
             term.print(Panel(Group(*texts), title="Contexto humano", border_style="#8270c4"))
-        term.print(Text(" Cero señales no garantiza seguridad. Las coincidencias requieren revisión.",
-                        style="dim"))
+        if report.get("limitations"):
+            limits = [Text("- " + safe_text(item)) for item in report["limitations"]]
+            term.print(
+                Panel(Group(*limits), title="Alcance y qué NO se revisó (limitaciones)", border_style="#24465c")
+            )
+        next_steps = []
+        if data.get("report_type") == "local_scan_case" and data.get("id"):
+            if signals and completed < len(signals) and source:
+                next_steps.append(
+                    f"- Corroborar y rastrear alertas: sentinelforge scan-coordinator "
+                    f"{data['id']} {safe_text(source['relative_path'])} --format pretty"
+                )
+            assessments = data.get("agent_assessments") or {}
+            finding_results = data.get("finding_results") or {}
+            legacy_inv = data.get("argument_investigation")
+            eligible_uninvestigated = []
+            unverified_agent = []
+            for idx, signal in enumerate(signals):
+                fp = signal["fingerprint"]
+                saved = finding_results.get(fp)
+                trace = (
+                    saved["investigation"]["traces"][0]
+                    if saved and saved.get("investigation")
+                    else (legacy_inv["traces"][idx] if legacy_inv else None)
+                )
+                if (
+                    trace
+                    and trace["verification"]["result"] == "inconclusive"
+                    and trace["hypothesis"]["reason"] in _AGENT_ELIGIBLE_REASONS
+                    and fp not in assessments
+                ):
+                    eligible_uninvestigated.append(fp)
+                if fp in assessments and assessments[fp].get("verification") is None:
+                    unverified_agent.append(fp)
+            if eligible_uninvestigated:
+                next_steps.append(
+                    f"- Consultar agente IA (local mock o --provider gemini --allow-external): "
+                    f"sentinelforge scan-investigate {data['id']} --signal {eligible_uninvestigated[0]} "
+                    "--provider mock --format pretty"
+                )
+            if unverified_agent and source:
+                next_steps.append(
+                    f"- Verificar premisa del agente contra AST local: "
+                    f"sentinelforge scan-verify-agent {data['id']} {safe_text(source['relative_path'])} "
+                    f"--signal {unverified_agent[0]} --format pretty"
+                )
+            if data.get("question") and data["question"]["status"] == "pending":
+                next_steps.append(
+                    f"- Registrar contexto humano desde la web (#case/{data['id']}) o con scan-answer"
+                )
+            next_steps.append(
+                f"- Reabrir este expediente: sentinelforge scan-report {data['id']} --format pretty"
+            )
+        elif source and state != "ERROR":
+            next_steps.append(
+                "- Este análisis fue efímero (no se guardó). Usa 'sentinelforge scan "
+                + safe_text(source["relative_path"])
+                + "' para guardar expediente."
+            )
+            next_steps.append(
+                "- Agente IA en ejemplos sintéticos: "
+                "sentinelforge investigate-example call-result --format pretty"
+            )
+        if not next_steps:
+            next_steps.append(
+                "- Agente IA (ejemplos sintéticos, sin subir tu código): "
+                "sentinelforge investigate-example call-result --format pretty"
+            )
+        term.print(Panel(Group(*(Text(step) for step in next_steps)), title="Siguientes pasos",
+                         border_style="#24465c"))
     else:
         term.print(Panel(Text(safe_text(json.dumps(data, ensure_ascii=False, indent=2))),
                          title="Contrato / datos de demostración" if "is_demo" in str(data)

@@ -13,8 +13,11 @@ from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .argument_lineage import ArgumentInvestigationReceipt, LineageError
+from .case_agent import AgentInvestigateRequest
 from .contracts import AnalysisReport, DemoRevisionRequest, ReportRevision
 from .coordination import CoordinatorState
+from .investigator import InvestigationError
+from .llm import LLMError, ProviderStatus
 from .local_source import MAX_SOURCE_BYTES, LocalSourceError, normalize_source_label
 from .monitor import (
     MonitorAnswerReceipt,
@@ -27,6 +30,7 @@ from .scan_case import ScanAnswerReceipt, ScanCase
 from .service import AnalysisService
 from .simulation import SimulationStartRequest, SimulationTrace
 from .source_review import SourceReviewError, SourceReviewReceipt
+from .verifier import VerificationError
 from .web import WEB_PAGE
 from .workflow import WorkflowAdvanceRequest, WorkflowCheckpoint, WorkflowConflictError
 
@@ -40,6 +44,35 @@ def create_app(
     app.state.analysis_service = service or AnalysisService(database_path)
     app.mount("/assets", StaticFiles(directory=Path(__file__).with_name("static")), name="assets")
     scanner_slots = asyncio.Semaphore(2)
+    agent_slots = asyncio.Semaphore(2)
+
+    def llm_http_status(code: str) -> int:
+        if code in {
+            "llm_unknown_provider", "llm_config_invalid", "llm_env_invalid",
+            "llm_env_too_large", "llm_env_unsafe", "llm_env_unreadable",
+        }:
+            return 400
+        if code in {
+            "llm_external_disabled", "llm_consent_required",
+            "llm_api_key_missing", "llm_api_key_invalid",
+        }:
+            return 403
+        if code in {"llm_rate_limited", "llm_unavailable"}:
+            return 503
+        if code == "llm_timeout":
+            return 504
+        return 502
+
+    def verify_http_status(code: str) -> int:
+        if code in {
+            "verification_proposal_required", "verification_proposal_changed",
+            "verification_signal_mismatch", "verification_context_mismatch",
+            "verification_observation_mismatch",
+        }:
+            return 409
+        if code == "verification_worker_timeout":
+            return 504
+        return 502
 
     @asynccontextmanager
     async def artifact_input(request: Request):
@@ -110,6 +143,74 @@ def create_app(
                 raise HTTPException(status_code=404, detail=error.args[0]) from error
             except (SourceReviewError, LineageError) as error:
                 raise HTTPException(status_code=error.http_status, detail=str(error)) from error
+
+    @app.get("/v1/llm/status", response_model=ProviderStatus)
+    def llm_status_endpoint(
+        provider: str | None = Query(default=None, max_length=32),
+    ) -> ProviderStatus:
+        try:
+            return app.state.analysis_service.get_llm_status(provider)
+        except LLMError as error:
+            raise HTTPException(status_code=llm_http_status(str(error)), detail=str(error)) from error
+
+    @app.post(
+        "/v1/local-scans/{analysis_id}/agent/{signal_fingerprint}/investigate",
+        response_model=ScanCase,
+    )
+    async def agent_investigate_finding(
+        analysis_id: str,
+        payload: AgentInvestigateRequest,
+        request: Request,
+        signal_fingerprint: str = PathParameter(pattern=r"^[0-9a-f]{64}$"),
+    ) -> ScanCase:
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(status_code=403, detail="origin_not_allowed")
+        if agent_slots.locked():
+            raise HTTPException(status_code=503, detail="agent_busy")
+        async with agent_slots:
+            try:
+                return await run_in_threadpool(
+                    app.state.analysis_service.investigate_case_finding,
+                    analysis_id,
+                    signal_fingerprint,
+                    provider=payload.provider,
+                    allow_external=payload.allow_external,
+                )
+            except LookupError as error:
+                raise HTTPException(status_code=404, detail=error.args[0]) from error
+            except InvestigationError as error:
+                raise HTTPException(status_code=409, detail=str(error)) from error
+            except LLMError as error:
+                raise HTTPException(
+                    status_code=llm_http_status(str(error)), detail=str(error)
+                ) from error
+
+    @app.put(
+        "/v1/local-scans/{analysis_id}/agent/{signal_fingerprint}/verify",
+        response_model=ScanCase,
+    )
+    async def agent_verify_finding(
+        analysis_id: str,
+        request: Request,
+        signal_fingerprint: str = PathParameter(pattern=r"^[0-9a-f]{64}$"),
+    ) -> ScanCase:
+        async with artifact_input(request) as content:
+            try:
+                return await run_in_threadpool(
+                    app.state.analysis_service.verify_case_finding_proposal,
+                    analysis_id,
+                    signal_fingerprint,
+                    content,
+                )
+            except LookupError as error:
+                raise HTTPException(status_code=404, detail=error.args[0]) from error
+            except SourceReviewError as error:
+                raise HTTPException(status_code=error.http_status, detail=str(error)) from error
+            except VerificationError as error:
+                raise HTTPException(
+                    status_code=verify_http_status(str(error)), detail=str(error)
+                ) from error
 
     @app.get("/v1/local-scans", response_model=list[ScanCase])
     def scan_history(limit: int = Query(default=25, ge=1, le=100),

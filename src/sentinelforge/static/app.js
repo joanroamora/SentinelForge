@@ -1,270 +1,891 @@
 (() => {
   'use strict';
+  const I = window.SF_I18N;
+  const t = (key, vars) => I.t(key, vars);
   const el = id => document.getElementById(id);
-  const names = {overview:'Vista general',new:'Nuevo análisis',history:'Expedientes',case:'Expediente',lab:'Laboratorio demo'};
-  const states = {COMPLETED:['Inspección terminada','teal'],PARTIAL:['Revisión pendiente','amber'],ERROR:['Error técnico','red']};
-  let rows = [], offset = 0, selected = null, current = null, latestRevision = 0, busy = false, draft = null, activeView='overview';
-  let reviewFile=null, reviewDraft=null, traceFile=null, traceDraft=null;
-  const make = (tag, text, cls) => { const node=document.createElement(tag); if(text!==undefined) node.textContent=text; if(cls)node.className=cls; return node; };
-  const short = id => id.replace('scan-','').slice(0,12);
-  const date = value => new Intl.DateTimeFormat('es',{dateStyle:'medium',timeStyle:'short'}).format(new Date(value));
-  function badge(status) { const [label,cls]=states[status]; return make('span',label,'badge '+cls); }
-  function notice(message,error=false) { el('app-status').hidden=!message; el('app-status').textContent=message; el('app-status').className='notice'+(error?' error':''); }
-  async function request(path,options) {
-    const response=await fetch(path,options);
-    if(!response.ok) {
-      let code=''; try { code=(await response.json()).detail; } catch { /* Generic error below. */ }
-      const messages={source_too_large:'El archivo supera los 64 KiB permitidos.',source_path_invalid:'Selecciona un nombre de archivo Python válido.',unsupported_file_type:'Solo se admiten archivos .py.',scanner_busy:'El motor está ocupado. Reintenta en unos segundos.',monitor_submission_conflict:'La clave de envío corresponde a otro contenido. Tu borrador se conserva.',monitor_question_already_answered:'La pregunta ya fue respondida. Actualiza el expediente; tu borrador se conserva.'};
-      Object.assign(messages,{source_hash_mismatch:'La huella del archivo no coincide con la fuente original. No se modificó el expediente.',source_review_already_recorded:'Ya se guardó una corroboración. Actualiza a la última revisión.',source_review_submission_conflict:'Esta clave de envío corresponde a otro expediente.',source_verifier_timeout:'La comprobación superó su tiempo límite. Puedes reintentar.',source_verifier_failed:'El verificador no pudo terminar. No se creó una revisión.',source_verifier_invalid_python:'El verificador no pudo interpretar esta fuente. El expediente conserva su estado.'});
-      Object.assign(messages,{lineage_review_required:'Primero corrobora todas las señales con la fuente original.',lineage_already_recorded:'Ya se guardó una investigación. Actualiza a la última revisión.',lineage_submission_conflict:'Esta clave de envío corresponde a otro expediente.',lineage_worker_timeout:'La investigación superó su tiempo límite. Puedes reintentar.',lineage_worker_failed:'La investigación no pudo terminar. No se creó una revisión.',lineage_invalid_output:'No se obtuvo un resultado válido. El expediente conserva su estado.'});
-      const error=new Error(messages[code] || (response.status===404?'No se encontró el expediente o la revisión.':response.status===422?'Revisa los datos enviados.':'No se pudo completar la operación. Puedes reintentar.'));
-      error.code=code; throw error;
+  const viewKeys = { overview: 'view_overview', new: 'view_new', history: 'view_history', case: 'view_case', lab: 'view_lab' };
+  const stateClasses = { COMPLETED: 'teal', PARTIAL: 'amber', ERROR: 'red' };
+  const AGENT_REASONS = new Set(['callee_not_followed', 'control_flow_or_opaque_statement', 'expression_out_of_scope', 'function_out_of_scope']);
+
+  let rows = [], offset = 0, selected = null, current = null, currentProgress = null;
+  let lastDashboard = null, latestRevision = 0, busy = false, draft = null, activeView = 'overview';
+  let reviewFile = null, reviewDraft = null, traceFile = null, traceDraft = null;
+  let connState = 'connecting', lastNotice = null;
+  const providerStatuses = {};
+
+  const make = (tag, text, cls) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  };
+  const short = id => id.replace('scan-', '').slice(0, 12);
+  const date = value => I.formatDate(value);
+  const num = value => I.formatNumber(value);
+  const stateLabel = status => t('st_' + status);
+  function badge(status) { return make('span', stateLabel(status), 'badge ' + stateClasses[status]); }
+
+  function renderConnection() {
+    el('connection').textContent = t('conn_' + connState);
+  }
+
+  function notice(message, error = false, key = null, vars = null) {
+    lastNotice = message ? { message, error, key, vars } : null;
+    el('app-status').hidden = !message;
+    el('app-status').textContent = message || '';
+    el('app-status').className = 'notice' + (error ? ' error' : '');
+  }
+
+  function noticeKey(key, error = false, vars = null) {
+    notice(t(key, vars), error, key, vars);
+  }
+
+  function errorMessage(code, status) {
+    if (code) {
+      const key = 'err_' + code;
+      const translated = t(key);
+      if (translated !== key) return translated;
+    }
+    if (status === 404) return t('err_404');
+    if (status === 422) return t('err_422');
+    return t('err_generic');
+  }
+
+  async function request(path, options) {
+    const response = await fetch(path, options);
+    if (!response.ok) {
+      let code = '';
+      try { code = (await response.json()).detail; } catch { /* Generic error below. */ }
+      const error = new Error(errorMessage(code, response.status));
+      error.code = code;
+      error.httpStatus = response.status;
+      throw error;
     }
     return response.json();
   }
-  function controls() {
-    document.querySelectorAll('.view:not(#view-lab) button').forEach(button=>button.disabled=busy);
-    el('scan-file').disabled=busy; el('scan-submit').disabled=busy||!selected;
-    el('scan-submit').textContent=busy?'Analizando y guardando…':'Analizar y guardar expediente ↗';
-    el('history-previous').disabled=busy||offset===0; el('history-next').disabled=busy||rows.length<25;
-    el('case-previous').disabled=busy||!current||current.revision<=1;
-    el('case-next').disabled=busy||!current||current.revision>=latestRevision;
-    const canAnswer=current&&current.revision===latestRevision&&current.question?.status==='pending';
-    for(const id of ['case-actor','case-role','case-text','case-answer-submit']) el(id).disabled=busy||!canAnswer;
-    const canReview=current&&current.revision===latestRevision&&current.report.status==='COMPLETED'&&current.report.signals.length&&!current.source_review;
-    el('case-review-file').disabled=busy||!canReview;
-    el('case-review-submit').disabled=busy||!canReview||!reviewFile;
-    const canTrace=current&&current.revision===latestRevision&&!current.argument_investigation&&current.source_review?.decisions.every(item=>item.result==='pattern_reproduced');
-    el('case-trace-file').disabled=busy||!canTrace;
-    el('case-trace-submit').disabled=busy||!canTrace||!traceFile;
-    const canCoordinate=!el('coordinator-form').hidden && current?.revision===latestRevision;
-    const original=el('coordinator-file').files[0];
-    el('coordinator-file').disabled=busy||!canCoordinate;
-    el('coordinator-signal').disabled=busy||!canCoordinate;
-    el('coordinator-submit').disabled=busy||!canCoordinate||!original||original.size>65536;
-  }
-  async function action(work) { if(busy)return; busy=true;controls();notice('Procesando en el entorno local…'); try {await work();notice('Operación completada.');}catch(error){notice(error instanceof TypeError?'No se pudo conectar con el servidor. Tu borrador se conserva.':error.message,true);}finally{busy=false;controls();} }
-  function view(name) {
-    document.querySelectorAll('.view').forEach(section=>section.hidden=section.id!=='view-'+name);
-    document.querySelectorAll('[data-view]').forEach(link=>link.classList.toggle('active',link.dataset.view===(name==='case'?'history':name)));
-    el('view-name').textContent=names[name];
-    if(activeView!==name)window.scrollTo(0,0);activeView=name;
-  }
-  function empty(container,title,description) { container.replaceChildren(); const box=make('div',undefined,'empty-state');box.append(make('strong',title),make('p',description));container.append(box); }
-  function renderDashboard(items) {
-    el('metric-total').textContent=items.length; el('metric-signals').textContent=items.reduce((n,item)=>n+item.report.signals.length,0);
-    el('metric-pending').textContent=items.filter(item=>item.question?.status==='pending').length;
-    el('metric-errors').textContent=items.filter(item=>item.status==='ERROR').length; el('nav-count').textContent=items.length+(items.length===25?'+':'');
-    const recent=el('recent-list'); recent.replaceChildren();
-    if(!items.length)empty(recent,'Tu primer expediente empieza aquí.','Selecciona Nuevo análisis o prueba uno de los ejemplos controlados.');
-    for(const item of items.slice(0,5)) {
-      const row=make('div',undefined,'recent-item'), label=make('div',item.report.source.relative_path,'recent-name');
-      label.append(make('small',`${short(item.id)} · ${item.report.signals.length} señales`));
-      const open=make('button','↗');open.type='button';open.setAttribute('aria-label','Abrir '+item.report.source.relative_path);open.onclick=()=>{location.hash='case/'+item.id;};
-      row.append(make('span','py','file-icon'),label,badge(item.status),open);recent.append(row);
-    }
-    const palette={COMPLETED:'#39b899',PARTIAL:'#e5ba6f',ERROR:'#d98178'},segments=[];let start=0;
-    el('chart-total').textContent=items.length;el('chart-legend').replaceChildren();
-    for(const state of Object.keys(palette)) {
-      const count=items.filter(item=>item.status===state).length,end=start+(items.length?count/items.length*100:0);
-      segments.push(`${palette[state]} ${start}% ${end}%`); start=end;
-      const row=make('div',undefined,'legend-row'),dot=make('span',undefined,'legend-dot');dot.style.background=palette[state];row.append(dot,make('span',state==='COMPLETED'?'Terminados':state==='PARTIAL'?'Por revisar':'Errores'),make('strong',count));el('chart-legend').append(row);
-    }
-    el('status-chart').style.background=items.length?'conic-gradient('+segments.join(',')+')':'#edf1f5';
-    el('status-chart').setAttribute('role','img');el('status-chart').setAttribute('aria-label',items.length+' expedientes. '+items.filter(x=>x.status==='PARTIAL').length+' por revisar.');
-  }
-  function renderHistory() {
-    const term=el('history-search').value.toLowerCase(),body=el('history-body');body.replaceChildren();
-    const filtered=rows.filter(item=>(item.report.source.relative_path+' '+item.id).toLowerCase().includes(term));
-    for(const item of filtered) {
-      const tr=make('tr'),file=make('td',item.report.source.relative_path);file.append(make('small',short(item.id),'mono'));
-      const status=make('td');status.append(badge(item.status));const open=make('button','Abrir ↗');open.onclick=()=>{location.hash='case/'+item.id;};
-      const link=make('td');link.append(open);tr.append(file,status,make('td',item.report.signals.length),make('td',item.question?(item.question.status==='pending'?'Pendiente':'Sin verificar'):'—'),make('td',date(item.created_at)),link);body.append(tr);
-    }
-    if(!filtered.length){const tr=make('tr'),td=make('td',rows.length?'No hay coincidencias en esta página.':'Todavía no hay expedientes en esta página.','empty-state');td.colSpan=6;tr.append(td);body.append(tr);}
-    el('history-page').textContent=`Página ${offset/25+1} · ${rows.length} expedientes`;controls();
-  }
-  async function loadHistory(pageOffset=offset){const loaded=await request('/v1/local-scans?limit=25&offset='+pageOffset);rows=loaded;offset=pageOffset;renderHistory();}
-  function refreshCounts(){request('/v1/local-scans?limit=25').then(renderDashboard).catch(()=>{el('nav-count').textContent='—';});}
-  function renderSourceReview(item) {
-    const review=item.source_review,historical=item.revision!==latestRevision;
-    el('case-review').hidden=!item.report.signals.length;
-    el('case-review-form').hidden=!!review||historical;
-    el('case-review-state').textContent=review?'Hash coincidente':'Pendiente';
-    el('case-review-state').className='badge '+(review?'teal':'amber');
-    el('case-review-explanation').textContent=review?'La comprobación usó bytes con el hash original. No se conservó el código aportado.':'Aporta el archivo original para contrastar su hash, la llamada y el literal shell=True. El código no se ejecuta ni se conserva.';
-    el('case-review-hint').textContent=historical&&!review?'Esta revisión todavía no incluye corroboración. Abre la última para aportarla.':review?'SHA-256 coincidente · '+date(review.checked_at)+' · riesgo sin verificar':'';
-    const results=el('case-review-results');results.replaceChildren();
-    const labels={pattern_reproduced:'Patrón reproducido',not_reproduced:'No reproducido',inconclusive:'Inconcluso'};
-    const reasons={literal_shell_true_observed:'La llamada y el literal shell=True están presentes.',location_does_not_match:'La ubicación no corresponde a la llamada reportada.',call_does_not_match:'La llamada no coincide con la señal.',shell_true_not_observed:'No se observó el literal True esperado.',binding_not_established:'No se pudo establecer el vínculo del nombre importado en este alcance.'};
-    for(const [index,decision] of (review?.decisions||[]).entries()) {
-      const signal=item.report.signals[index],card=make('article',undefined,'signal'),head=make('div',undefined,'signal-head');
-      head.append(make('span','SF-PY-001','tag'),make('strong',labels[decision.result]),make('span',`Línea ${signal.line}:${signal.column}`,'muted'));
-      card.append(head,make('p',reasons[decision.reason]));results.append(card);
-    }
-  }
-  function renderArgumentTrace(item) {
-    const investigation=item.argument_investigation,historical=item.revision!==latestRevision;
-    const ready=item.source_review?.decisions.every(decision=>decision.result==='pattern_reproduced');
-    el('case-trace').hidden=!item.report.signals.length;
-    el('case-trace-form').hidden=!!investigation||historical||!ready;
-    el('case-trace-state').textContent=investigation?'Recorrido guardado':historical?'Sin investigación en esta revisión':ready?'Listo para investigar':'Requiere corroboración';
-    el('case-trace-state').className='badge '+(investigation?'teal':'amber');
-    el('case-trace-hint').textContent=historical&&!investigation?'Esta revisión aún no incluye investigación. Abre la última para continuar.':!ready?'Primero corrobora la fuente y sus señales en el paso anterior.':investigation?'Hash original coincidente · '+date(investigation.checked_at)+' · comprobación independiente por paso':'Vuelve a aportar el archivo original. Solo seguimos asignaciones simples dentro de una función.';
-    const container=el('case-trace-results');container.replaceChildren();
-    drawTraces(container, investigation?.traces||[]);
-  }
-  function drawTraces(container, traces) {
-    const kinds={literal:'Literal',parameter:'Parámetro',call_result:'Resultado de llamada',assignment:'Asignación',sink:'Llamada con shell=True',unknown:'Origen desconocido'};
-    const results={steps_reproduced:'Pasos reproducidos',inconclusive:'Inconcluso',not_reproduced:'No reproducido'};
-    const stepResults={reproduced:'Paso reproducido',inconclusive:'Sin resolver',not_reproduced:'No reproducido'};
-    const reasons={straight_line_bindings:'Se reprodujo la cadena de asignaciones en la fuente original.',callee_not_followed:'El recorrido termina en el resultado de otra llamada; su implementación no se sigue.',binding_out_of_scope:'El nombre no tiene una asignación local que podamos seguir.',expression_out_of_scope:'La expresión queda fuera del alcance de las asignaciones simples.',control_flow_or_opaque_statement:'Una rama, bucle u otra operación impide resolver el recorrido.',function_out_of_scope:'La llamada queda fuera del alcance de una sola función y sus asignaciones simples.',dynamic_arguments:'Los argumentos dinámicos impiden identificar el comando en este alcance.',trace_limit:'Se alcanzó el límite de pasos o sentencias. El origen queda sin resolver.',argument_missing:'No se encontró un argumento de comando explícito.'};
-    for(const trace of traces) {
-      const {hypothesis,verification}=trace,card=make('article',undefined,'trace-card'),head=make('div',undefined,'trace-heading');
-      head.append(make('strong','Línea '+hypothesis.steps.at(-1).line),make('span',results[verification.result],'badge '+(verification.result==='steps_reproduced'?'teal':'amber')));
-      const chain=make('ol',undefined,'trace-chain');chain.setAttribute('aria-label','Recorrido del argumento, desde su origen hasta la llamada');
-      for(const [position,step] of hypothesis.steps.entries()) {
-        const node=make('li',undefined,'trace-node '+(verification.step_results[position]==='reproduced'?'reproduced':'unresolved'));
-        node.append(make('span',String(position+1).padStart(2,'0'),'trace-number'),make('strong',kinds[step.kind]));
-        node.append(make('code',step.symbol||(step.kind==='literal'?'valor omitido':step.kind==='call_result'?'función no seguida':'sin resolver')));
-        node.append(make('small',`Línea ${step.line}:${step.column} → ${step.end_line}:${step.end_column}`));
-        node.append(make('span',stepResults[verification.step_results[position]],'trace-check'));chain.append(node);
-      }
-      card.append(head,chain,make('p',verification.result==='not_reproduced'?'El comprobador no reprodujo la propuesta. Conservamos la discrepancia para revisión.':reasons[hypothesis.reason],'trace-reason'));container.append(card);
-    }
-  }
-  function renderCoordinator(progress, historical) {
-    const tasks=el('coordinator-tasks'), selector=el('coordinator-signal');
-    const outcomes={steps_reproduced:'pasos reproducidos',inconclusive:'inconcluso',not_reproduced:'sin reproducir'};
-    tasks.replaceChildren(); selector.replaceChildren();
-    for(const task of progress.tasks) {
-      const where='Línea '+task.line+', columna '+task.column;
-      let result='pendiente';
-      if(task.stage==='pending') {
-        const option=make('option',where);
-        option.value=task.signal_fingerprint;
-        selector.append(option);
+
+  function caseProgress(item) {
+    const signals = item.report.signals || [];
+    const perSignal = {};
+    let done = 0;
+    signals.forEach((signal, index) => {
+      const saved = item.finding_results?.[signal.fingerprint];
+      const decision = saved ? saved.review.decisions[0] : item.source_review?.decisions?.[index];
+      const trace = saved?.investigation ? saved.investigation.traces[0] : item.argument_investigation?.traces?.[index];
+      if (trace) {
+        const res = trace.verification.result;
+        perSignal[signal.fingerprint] = { label: t('tr_res_' + res), cls: res === 'steps_reproduced' ? 'teal' : 'amber' };
+        done += 1;
+      } else if (decision && decision.result !== 'pattern_reproduced') {
+        perSignal[signal.fingerprint] = { label: t('rev_' + decision.result), cls: 'amber' };
+        done += 1;
+      } else if (decision) {
+        perSignal[signal.fingerprint] = { label: t('case_sig_corroborated'), cls: 'amber' };
       } else {
-        result=(task.stage==='source_review'?'Patrón · ':'Recorrido · ')+outcomes[task.outcome];
+        perSignal[signal.fingerprint] = { label: t('case_sig_pending'), cls: 'amber' };
       }
-      const row=make('li',where+' — '+result);
-      const evidence=current.finding_results?.[task.signal_fingerprint];
-      if(evidence) {
-        const details=make('details');
-        details.append(make('summary','Ver comprobación'));
-        if(evidence.investigation)drawTraces(details,evidence.investigation.traces);
-        else details.append(make('p','Motivo del comprobador: '+evidence.review.decisions[0].reason));
+    });
+    return { done, total: signals.length, perSignal };
+  }
+
+  function controls() {
+    document.querySelectorAll('.view:not(#view-lab) button').forEach(button => { button.disabled = busy; });
+    el('scan-file').disabled = busy;
+    el('scan-submit').disabled = busy || !selected;
+    el('scan-submit').textContent = busy ? t('new_submitting') : t('new_submit');
+    el('history-previous').disabled = busy || offset === 0;
+    el('history-next').disabled = busy || rows.length < 25;
+    el('case-previous').disabled = busy || !current || current.revision <= 1;
+    el('case-next').disabled = busy || !current || current.revision >= latestRevision;
+    const canAnswer = current && current.revision === latestRevision && current.question?.status === 'pending';
+    for (const id of ['case-actor', 'case-role', 'case-text', 'case-answer-submit']) el(id).disabled = busy || !canAnswer;
+    const canReview = current && current.revision === latestRevision && current.report.status === 'COMPLETED' && current.report.signals.length && !current.source_review;
+    el('case-review-file').disabled = busy || !canReview;
+    el('case-review-submit').disabled = busy || !canReview || !reviewFile;
+    const canTrace = current && current.revision === latestRevision && !current.argument_investigation && current.source_review?.decisions.every(item => item.result === 'pattern_reproduced');
+    el('case-trace-file').disabled = busy || !canTrace;
+    el('case-trace-submit').disabled = busy || !canTrace || !traceFile;
+    const canCoordinate = !el('coordinator-form').hidden && current?.revision === latestRevision;
+    const original = el('coordinator-file').files[0];
+    el('coordinator-file').disabled = busy || !canCoordinate;
+    el('coordinator-signal').disabled = busy || !canCoordinate;
+    el('coordinator-submit').disabled = busy || !canCoordinate || !original || original.size > 65536;
+    const canAgent = !el('agent-investigate-form').hidden && current?.revision === latestRevision;
+    const provider = el('agent-provider').value;
+    const pStatus = providerStatuses[provider];
+    const extBlocked = provider === 'gemini' && (!pStatus || !!pStatus.blocked_reason || !el('agent-consent').checked);
+    el('agent-signal').disabled = busy || !canAgent;
+    el('agent-provider').disabled = busy || !canAgent;
+    el('agent-consent').disabled = busy || !canAgent || provider !== 'gemini' || !pStatus || !!pStatus.blocked_reason;
+    el('agent-consent-wrap').hidden = provider !== 'gemini';
+    el('agent-investigate-submit').disabled = busy || !canAgent || !el('agent-signal').value || extBlocked;
+    const canVerifyAgent = !el('agent-verify-form').hidden && current?.revision === latestRevision;
+    const verifyFile = el('agent-verify-file').files[0];
+    el('agent-verify-signal').disabled = busy || !canVerifyAgent;
+    el('agent-verify-file').disabled = busy || !canVerifyAgent;
+    el('agent-verify-submit').disabled = busy || !canVerifyAgent || !el('agent-verify-signal').value || !verifyFile || verifyFile.size > 65536;
+  }
+
+  async function action(work) {
+    if (busy) return;
+    busy = true;
+    controls();
+    noticeKey('notice_working');
+    try {
+      await work();
+      noticeKey('notice_done');
+    } catch (error) {
+      if (error instanceof TypeError) noticeKey('notice_offline', true);
+      else notice(error.message, true);
+    } finally {
+      busy = false;
+      controls();
+    }
+  }
+
+  function view(name) {
+    document.querySelectorAll('.view').forEach(section => { section.hidden = section.id !== 'view-' + name; });
+    document.querySelectorAll('[data-view]').forEach(link => { link.classList.toggle('active', link.dataset.view === (name === 'case' ? 'history' : name)); });
+    el('view-name').textContent = t(viewKeys[name]);
+    if (activeView !== name) window.scrollTo(0, 0);
+    activeView = name;
+  }
+
+  function empty(container, title, description) {
+    container.replaceChildren();
+    const box = make('div', undefined, 'empty-state');
+    box.append(make('strong', title), make('p', description));
+    container.append(box);
+  }
+
+  function signalCountText(count) {
+    return count === 1 ? t('signals_one') : t('signals_many', { n: count });
+  }
+
+  function renderDashboard(items) {
+    lastDashboard = items;
+    el('metric-total').textContent = items.length;
+    el('metric-signals').textContent = items.reduce((n, item) => n + item.report.signals.length, 0);
+    el('metric-pending').textContent = items.filter(item => item.question?.status === 'pending').length;
+    el('metric-errors').textContent = items.filter(item => item.status === 'ERROR').length;
+    el('nav-count').textContent = items.length + (items.length === 25 ? '+' : '');
+    const recent = el('recent-list');
+    recent.replaceChildren();
+    if (!items.length) empty(recent, t('ov_empty_title'), t('ov_empty_desc'));
+    for (const item of items.slice(0, 5)) {
+      const row = make('div', undefined, 'recent-item');
+      const label = make('div', item.report.source.relative_path, 'recent-name');
+      label.append(make('small', `${short(item.id)} · ${signalCountText(item.report.signals.length)}`));
+      const open = make('button', '↗');
+      open.type = 'button';
+      open.setAttribute('aria-label', t('hist_open_btn') + ' ' + item.report.source.relative_path);
+      open.onclick = () => { location.hash = 'case/' + item.id; };
+      row.append(make('span', 'py', 'file-icon'), label, badge(item.status), open);
+      recent.append(row);
+    }
+    const palette = { COMPLETED: '#39b899', PARTIAL: '#e5ba6f', ERROR: '#d98178' };
+    const legendKeys = { COMPLETED: 'ov_legend_completed', PARTIAL: 'ov_legend_partial', ERROR: 'ov_legend_error' };
+    const segments = [];
+    let start = 0;
+    el('chart-total').textContent = items.length;
+    el('chart-legend').replaceChildren();
+    for (const state of Object.keys(palette)) {
+      const count = items.filter(item => item.status === state).length;
+      const end = start + (items.length ? count / items.length * 100 : 0);
+      segments.push(`${palette[state]} ${start}% ${end}%`);
+      start = end;
+      const row = make('div', undefined, 'legend-row');
+      const dot = make('span', undefined, 'legend-dot');
+      dot.style.background = palette[state];
+      row.append(dot, make('span', t(legendKeys[state])), make('strong', count));
+      el('chart-legend').append(row);
+    }
+    el('status-chart').style.background = items.length ? 'conic-gradient(' + segments.join(',') + ')' : '#edf1f5';
+    el('status-chart').setAttribute('role', 'img');
+    el('status-chart').setAttribute('aria-label', `${items.length} ${t('ov_chart_unit')}`);
+  }
+
+  function renderHistory() {
+    const term = el('history-search').value.toLowerCase();
+    const body = el('history-body');
+    body.replaceChildren();
+    const filtered = rows.filter(item => (item.report.source.relative_path + ' ' + item.id).toLowerCase().includes(term));
+    for (const item of filtered) {
+      const tr = make('tr');
+      const file = make('td', item.report.source.relative_path);
+      file.append(make('small', short(item.id), 'mono'));
+      const status = make('td');
+      status.append(badge(item.status));
+      const prog = caseProgress(item);
+      const checksText = prog.total ? t('chk_progress', { done: prog.done, total: prog.total }) : t('chk_na');
+      const ctxText = item.question ? (item.question.status === 'pending' ? t('ctx_pending') : t('ctx_answered')) : t('chk_na');
+      const open = make('button', t('hist_open_btn'));
+      open.type = 'button';
+      open.onclick = () => { location.hash = 'case/' + item.id; };
+      const link = make('td');
+      link.append(open);
+      tr.append(file, status, make('td', item.report.signals.length), make('td', checksText), make('td', ctxText), make('td', date(item.created_at)), link);
+      body.append(tr);
+    }
+    if (!filtered.length) {
+      const tr = make('tr');
+      const td = make('td', rows.length ? t('hist_empty_match') : t('hist_empty_none'), 'empty-state');
+      td.colSpan = 7;
+      tr.append(td);
+      body.append(tr);
+    }
+    el('history-page').textContent = t('hist_page_info', { page: offset / 25 + 1, count: rows.length });
+    controls();
+  }
+
+  async function loadHistory(pageOffset = offset) {
+    const loaded = await request('/v1/local-scans?limit=25&offset=' + pageOffset);
+    rows = loaded;
+    offset = pageOffset;
+    renderHistory();
+  }
+
+  function refreshCounts() {
+    request('/v1/local-scans?limit=25').then(renderDashboard).catch(() => { el('nav-count').textContent = '—'; });
+  }
+
+  function drawTraces(container, traces) {
+    for (const trace of traces) {
+      const { hypothesis, verification } = trace;
+      const card = make('article', undefined, 'trace-card');
+      const head = make('div', undefined, 'trace-heading');
+      head.append(
+        make('strong', t('tr_line', { line: hypothesis.steps.at(-1).line })),
+        make('span', t('tr_res_' + verification.result), 'badge ' + (verification.result === 'steps_reproduced' ? 'teal' : 'amber'))
+      );
+      const chain = make('ol', undefined, 'trace-chain');
+      chain.setAttribute('aria-label', t('tr_aria'));
+      for (const [position, step] of hypothesis.steps.entries()) {
+        const stepResult = verification.step_results[position];
+        const node = make('li', undefined, 'trace-node ' + (stepResult === 'reproduced' ? 'reproduced' : 'unresolved'));
+        node.append(make('span', String(position + 1).padStart(2, '0'), 'trace-number'), make('strong', t('tr_kind_' + step.kind)));
+        const fallback = step.kind === 'literal' ? t('tr_val_omitted') : step.kind === 'call_result' ? t('tr_val_not_followed') : t('tr_val_unresolved');
+        node.append(make('code', step.symbol || fallback));
+        node.append(make('small', t('tr_span', { l1: step.line, c1: step.column, l2: step.end_line, c2: step.end_column })));
+        node.append(make('span', t('tr_step_' + stepResult), 'trace-check'));
+        chain.append(node);
+      }
+      const reasonText = verification.result === 'not_reproduced' ? t('tr_not_reproduced_msg') : t('tr_r_' + hypothesis.reason);
+      card.append(head, chain, make('p', reasonText, 'trace-reason'));
+      container.append(card);
+    }
+  }
+
+  function renderSourceReview(item) {
+    const review = item.source_review;
+    const historical = item.revision !== latestRevision;
+    el('case-review').hidden = !item.report.signals.length;
+    el('case-review-form').hidden = !!review || historical;
+    el('case-review-state').textContent = review ? t('legacy_review_matched') : t('legacy_review_pending');
+    el('case-review-state').className = 'badge ' + (review ? 'teal' : 'amber');
+    el('case-review-explanation').textContent = review ? t('legacy_review_exp_done') : t('legacy_review_exp_todo');
+    el('case-review-hint').textContent = historical && !review
+      ? t('legacy_review_hint_hist')
+      : review ? t('legacy_review_hint_done', { date: date(review.checked_at) }) : '';
+    if (!reviewFile) el('case-review-file-info').textContent = t('legacy_review_file_info');
+    else el('case-review-file-info').textContent = t('file_ready_review', { name: reviewFile.name, bytes: num(reviewFile.size) });
+    const results = el('case-review-results');
+    results.replaceChildren();
+    for (const [index, decision] of (review?.decisions || []).entries()) {
+      const signal = item.report.signals[index];
+      const card = make('article', undefined, 'signal');
+      const head = make('div', undefined, 'signal-head');
+      head.append(make('span', 'SF-PY-001', 'tag'), make('strong', t('rev_' + decision.result)), make('span', t('tr_line', { line: `${signal.line}:${signal.column}` }), 'muted'));
+      card.append(head, make('p', t('rev_r_' + decision.reason)));
+      results.append(card);
+    }
+  }
+
+  function renderArgumentTrace(item) {
+    const investigation = item.argument_investigation;
+    const historical = item.revision !== latestRevision;
+    const ready = item.source_review?.decisions.every(decision => decision.result === 'pattern_reproduced');
+    el('case-trace').hidden = !item.report.signals.length;
+    el('case-trace-form').hidden = !!investigation || historical || !ready;
+    el('case-trace-state').textContent = investigation
+      ? t('legacy_trace_saved')
+      : historical ? t('legacy_trace_hist') : ready ? t('legacy_trace_ready') : t('legacy_trace_req');
+    el('case-trace-state').className = 'badge ' + (investigation ? 'teal' : 'amber');
+    el('case-trace-hint').textContent = historical && !investigation
+      ? t('legacy_trace_hint_hist')
+      : !ready ? t('legacy_trace_hint_req')
+      : investigation ? t('legacy_trace_hint_done', { date: date(investigation.checked_at) }) : t('legacy_trace_hint_ready');
+    if (!traceFile) el('case-trace-file-info').textContent = t('legacy_trace_file_info');
+    else el('case-trace-file-info').textContent = t('file_ready_trace', { name: traceFile.name, bytes: num(traceFile.size) });
+    const container = el('case-trace-results');
+    container.replaceChildren();
+    drawTraces(container, investigation?.traces || []);
+  }
+
+  function renderCoordinator(progress, historical) {
+    const tasks = el('coordinator-tasks');
+    const selector = el('coordinator-signal');
+    tasks.replaceChildren();
+    selector.replaceChildren();
+    for (const task of progress.tasks) {
+      const where = t('coord_where', { line: task.line, col: task.column });
+      const row = make('li', undefined, 'coord-task');
+      const head = make('div', undefined, 'coord-task-head');
+      head.append(make('strong', where));
+      if (task.stage === 'pending') {
+        const option = make('option', where);
+        option.value = task.signal_fingerprint;
+        selector.append(option);
+        head.append(make('span', t('coord_stage_pending'), 'badge amber'));
+      } else {
+        const stageText = task.stage === 'source_review' ? t('coord_stage_review') : t('coord_stage_trace');
+        const outcomeText = t('tr_res_' + task.outcome);
+        head.append(make('span', `${stageText} · ${outcomeText}`, 'badge ' + (task.outcome === 'steps_reproduced' ? 'teal' : 'amber')));
+      }
+      row.append(head);
+      const evidence = current.finding_results?.[task.signal_fingerprint];
+      if (evidence) {
+        const details = make('details');
+        details.append(make('summary', t('coord_view_check')));
+        if (evidence.investigation) drawTraces(details, evidence.investigation.traces);
+        else details.append(make('p', t('coord_reviewer_reason', { reason: t('rev_r_' + evidence.review.decisions[0].reason) }), 'muted'));
         row.append(details);
       }
       tasks.append(row);
     }
-    el('case-coordinator').hidden=progress.tasks.length===0;
-    el('coordinator-count').textContent=selector.length+(selector.length===1?' pendiente de ':' pendientes de ')+progress.tasks.length;
-    el('coordinator-form').hidden=historical||selector.length===0;
+    const total = progress.tasks.length;
+    el('case-coordinator').hidden = total === 0;
+    const pendingCount = selector.length;
+    el('coordinator-count').textContent = pendingCount === 0
+      ? t('coord_all_done', { total })
+      : pendingCount === 1 ? t('coord_pending_one', { total }) : t('coord_pending_many', { n: pendingCount, total });
+    el('coordinator-count').className = 'badge ' + (pendingCount === 0 ? 'teal' : 'amber');
+    el('coordinator-form').hidden = historical || pendingCount === 0;
   }
-  function renderCase(item, progress) {
-    const changed=!current||current.id!==item.id;current=item;
-    if(changed){draft=null;reviewFile=null;reviewDraft=null;el('case-review-file').value='';el('case-review-file-info').textContent='Puede tener otro nombre; los bytes deben coincidir con el archivo analizado. Hasta 64 KiB.';for(const id of ['case-actor','case-role','case-text'])el(id).value='';}
-    if(changed){traceFile=null;traceDraft=null;el('case-trace-file').value='';el('case-trace-file-info').textContent='Archivo .py de hasta 64 KiB, con los mismos bytes del análisis.';}
-    if(changed)el('coordinator-file').value='';
-    el('case-title').textContent=item.report.source.relative_path;el('case-id').textContent=item.id;
-    const [label,cls]=states[item.status];el('case-status').textContent=label;el('case-status').className='badge '+cls;
-    el('case-version').textContent=`Revisión ${item.revision} de ${latestRevision} · ${date(item.created_at)}`;
-    el('case-size').textContent=`${item.report.source.size_bytes.toLocaleString('es')} bytes · Python ${item.report.python_version}`;
-    el('case-hash').textContent=item.report.source.sha256;el('case-signal-count').textContent=item.report.signals.length+(item.report.signals.length===1?' señal':' señales');
-    el('case-errors').hidden=!item.report.errors.length;el('case-errors').textContent=item.report.errors.map(error=>error.code+' · '+error.message).join('\n');
-    const signals=el('case-signals');signals.replaceChildren();
-    if(!item.report.signals.length)empty(signals,item.status==='ERROR'?'La inspección no se completó.':'Sin coincidencias para esta regla.',item.status==='ERROR'?'Consulta el error técnico antes de volver a intentarlo.':'Este resultado no garantiza que el archivo sea seguro.');
-    for(const signal of item.report.signals) {const card=make('article',undefined,'signal'),head=make('div',undefined,'signal-head');head.append(make('span',signal.rule_id,'tag'),make('strong',signal.call),make('span','Sin verificar','badge amber'));card.append(head,make('p',signal.message),make('div',`Línea ${signal.line}:${signal.column} → ${signal.end_line}:${signal.end_column} · warning`,'signal-location'));signals.append(card);}
-    el('case-context').hidden=!item.question;el('case-answer-display').replaceChildren();
-    if(item.question) {
-      el('case-question').textContent=item.question.prompt;el('case-question-state').textContent=item.question.status==='pending'?'Pendiente':'Recibido · sin verificar';el('case-question-state').className='badge '+(item.question.status==='pending'?'amber':'teal');
-      const historical=item.revision!==latestRevision;el('case-answer-form').hidden=historical||item.question.status==='answered';
-      el('case-answer-hint').textContent=historical?'Revisión histórica. Abre la última revisión para aportar contexto.':item.question.status==='answered'?'El contexto se conserva; las señales siguen sin verificar.':'';
-      for(const statement of item.human_statements)el('case-answer-display').append(make('blockquote',statement.text),make('p',`${statement.actor} · ${statement.role} · ${date(statement.created_at)} · unverified`));
-      if(draft&&item.question.status==='answered'&&el('case-text').value&&item.human_statements[0]?.id!=='statement-'+draft.id){const saved=make('details');saved.append(make('summary','Borrador local conservado'),make('pre',el('case-text').value));el('case-answer-display').append(saved);}
+
+  function renderProviderStatusText() {
+    const provider = el('agent-provider').value;
+    const node = el('agent-provider-status');
+    const st = providerStatuses[provider];
+    if (!st) {
+      node.textContent = t('agent_status_checking');
+      node.className = 'agent-provider-status';
+      return;
     }
+    if (st.error) {
+      node.textContent = t('agent_status_error');
+      node.className = 'agent-provider-status blocked';
+      return;
+    }
+    if (st.blocked_reason === 'llm_external_disabled') {
+      node.textContent = t('agent_status_blocked_disabled', { provider: st.provider });
+      node.className = 'agent-provider-status blocked';
+    } else if (st.blocked_reason === 'llm_api_key_missing') {
+      node.textContent = t('agent_status_blocked_key', { provider: st.provider });
+      node.className = 'agent-provider-status blocked';
+    } else if (st.external) {
+      node.textContent = t('agent_status_ready_ext', { provider: st.provider, model: st.model });
+      node.className = 'agent-provider-status';
+    } else {
+      node.textContent = t('agent_status_ready_local', { provider: st.provider, model: st.model });
+      node.className = 'agent-provider-status';
+    }
+  }
+
+  function loadProviderStatus(provider) {
+    request('/v1/llm/status?provider=' + encodeURIComponent(provider))
+      .then(status => {
+        providerStatuses[provider] = status;
+        renderProviderStatusText();
+        controls();
+      })
+      .catch(() => {
+        providerStatuses[provider] = { error: true, blocked_reason: 'error' };
+        renderProviderStatusText();
+        controls();
+      });
+  }
+
+  function renderAgentSection(item, historical) {
+    const list = el('agent-assessments');
+    const sel = el('agent-signal');
+    const verSel = el('agent-verify-signal');
+    list.replaceChildren();
+    sel.replaceChildren();
+    verSel.replaceChildren();
+    const assessments = item.agent_assessments || {};
+    const eligible = [];
+    (item.report.signals || []).forEach((signal, index) => {
+      const saved = item.finding_results?.[signal.fingerprint];
+      const trace = saved?.investigation ? saved.investigation.traces[0] : item.argument_investigation?.traces?.[index];
+      const isEligibleTrace = trace && trace.verification.result === 'inconclusive' && AGENT_REASONS.has(trace.hypothesis.reason);
+      if (isEligibleTrace || assessments[signal.fingerprint]) {
+        eligible.push({ signal, trace, assessment: assessments[signal.fingerprint] || null });
+      }
+    });
+    el('case-agent').hidden = eligible.length === 0;
+    if (!eligible.length) return;
+
+    for (const entry of eligible) {
+      const { signal, trace, assessment } = entry;
+      const where = t('coord_where', { line: signal.line, col: signal.column });
+      const opt = make('option', `${where} · ${trace ? trace.hypothesis.reason : ''}`);
+      opt.value = signal.fingerprint;
+      sel.append(opt);
+
+      const card = make('article', undefined, 'agent-card');
+      const head = make('div', undefined, 'agent-card-head');
+      head.append(make('strong', where), make('code', signal.fingerprint.slice(0, 12)));
+      if (!assessment) {
+        head.append(make('span', t('agent_no_proposal'), 'tag'));
+        card.append(head);
+        list.append(card);
+        continue;
+      }
+
+      const prop = assessment.proposal;
+      const run = prop.run;
+      const out = run.output;
+      head.append(make('span', t('agent_prop_badge'), 'badge amber'));
+      card.append(head);
+
+      const metaText = run.usage && run.usage.total_tokens !== null
+        ? t('agent_meta_tokens', { provider: run.provider, model: run.model, ms: num(run.elapsed_ms), tokens: num(run.usage.total_tokens) })
+        : t('agent_meta_simple', { provider: run.provider, model: run.model, ms: num(run.elapsed_ms) });
+      card.append(make('p', metaText, 'agent-meta'));
+
+      const dl = make('dl', undefined, 'agent-dl');
+      const rows = [
+        [t('agent_f_reason'), prop.context.reason],
+        [t('agent_f_premise'), t('premise_' + out.premise)],
+        [t('agent_f_hypothesis'), out.hypothesis],
+        [t('agent_f_missing'), out.missing_context],
+        [t('agent_f_question'), out.question],
+      ];
+      for (const [label, value] of rows) {
+        const pair = make('div');
+        pair.append(make('dt', label), make('dd', value));
+        dl.append(pair);
+      }
+      card.append(dl);
+
+      const ver = assessment.verification;
+      if (ver) {
+        const cls = ver.result === 'supported' ? 'teal' : ver.result === 'contradicted' ? 'red' : 'amber';
+        const loc = ver.observation.location;
+        card.append(make('div', t('agent_ver_done', {
+          result: t('ver_' + ver.result),
+          form: t('premise_' + ver.observation.form),
+          line: loc.line,
+          col: loc.column,
+        }), 'agent-ver ' + cls));
+      } else {
+        card.append(make('div', t('agent_ver_pending'), 'agent-ver amber'));
+        const vOpt = make('option', `${where} (${run.provider})`);
+        vOpt.value = signal.fingerprint;
+        verSel.append(vOpt);
+      }
+      list.append(card);
+    }
+
+    el('agent-investigate-form').hidden = historical || sel.length === 0;
+    el('agent-verify-form').hidden = historical || verSel.length === 0;
+    renderProviderStatusText();
+    if (!historical && !providerStatuses[el('agent-provider').value]) {
+      loadProviderStatus(el('agent-provider').value);
+    }
+  }
+
+  function renderCaseFacts(item, prog) {
+    const verdict = el('case-verdict');
+    verdict.className = 'verdict-banner ' + stateClasses[item.status];
+    verdict.textContent = item.status === 'ERROR'
+      ? t('case_verdict_error')
+      : item.status === 'PARTIAL'
+        ? t('case_verdict_partial', { n: item.report.signals.length })
+        : t('case_verdict_completed');
+
+    const facts = el('case-facts');
+    facts.replaceChildren();
+    const pct = (item.report.source.size_bytes / 65536 * 100).toFixed(1);
+    const checksVal = prog.total ? t('chk_progress', { done: prog.done, total: prog.total }) : t('ctx_na');
+    const ctxVal = item.question ? (item.question.status === 'pending' ? t('ctx_pending') : t('ctx_answered')) : t('ctx_na');
+    const items = [
+      [t('fact_engine'), `${item.report.detector} v${item.report.detector_version} · Python ${item.report.python_version}`, false],
+      [t('fact_rules'), t('fact_rules_val'), false],
+      [t('fact_mode'), t('fact_mode_val'), false],
+      [t('fact_size'), t('fact_size_val', { bytes: num(item.report.source.size_bytes), pct }), false],
+      [t('fact_checks'), checksVal, false],
+      [t('fact_context'), ctxVal, false],
+      [t('fact_cli'), `sentinelforge scan-report ${item.id} --format pretty`, true],
+    ];
+    for (const [label, value, mono] of items) {
+      const box = make('div', undefined, 'fact-item' + (mono ? ' fact-wide' : ''));
+      box.append(make('dt', label));
+      const dd = make('dd');
+      dd.append(mono ? make('code', value) : document.createTextNode(value));
+      box.append(dd);
+      facts.append(box);
+    }
+  }
+
+  function renderCase(item, progress) {
+    const changed = !current || current.id !== item.id;
+    current = item;
+    currentProgress = progress;
+    if (changed) {
+      draft = null;
+      reviewFile = null;
+      reviewDraft = null;
+      traceFile = null;
+      traceDraft = null;
+      el('case-review-file').value = '';
+      el('case-trace-file').value = '';
+      el('coordinator-file').value = '';
+      el('agent-verify-file').value = '';
+      el('agent-consent').checked = false;
+      for (const id of ['case-actor', 'case-role', 'case-text']) el(id).value = '';
+    }
+    const historical = item.revision !== latestRevision;
+    const prog = caseProgress(item);
+
+    el('case-title').textContent = item.report.source.relative_path;
+    el('case-id').textContent = item.id;
+    el('case-status').textContent = stateLabel(item.status);
+    el('case-status').className = 'badge ' + stateClasses[item.status];
+    el('case-version').textContent = t('case_rev_meta', { rev: item.revision, latest: latestRevision, date: date(item.created_at) });
+    el('case-historical-banner').hidden = !historical;
+    el('case-historical-banner').textContent = historical ? t('historical_banner', { rev: item.revision, latest: latestRevision }) : '';
+
+    el('case-hash').textContent = item.report.source.sha256;
+    el('case-signal-count').textContent = signalCountText(item.report.signals.length);
+    el('case-errors').hidden = !item.report.errors.length;
+    el('case-errors').textContent = item.report.errors.map(error => error.code + ' · ' + error.message).join('\n');
+
+    renderCaseFacts(item, prog);
+
+    const signals = el('case-signals');
+    signals.replaceChildren();
+    if (!item.report.signals.length) {
+      empty(
+        signals,
+        item.status === 'ERROR' ? t('case_no_signals_err_t') : t('case_no_signals_ok_t'),
+        item.status === 'ERROR' ? t('case_no_signals_err_d') : t('case_no_signals_ok_d')
+      );
+    }
+    for (const signal of item.report.signals) {
+      const card = make('article', undefined, 'signal');
+      const head = make('div', undefined, 'signal-head');
+      const checkInfo = prog.perSignal[signal.fingerprint];
+      head.append(
+        make('span', signal.rule_id, 'tag'),
+        make('strong', signal.call),
+        make('span', checkInfo.label, 'badge ' + checkInfo.cls),
+        make('span', t('unverified_risk'), 'badge amber')
+      );
+      const loc = t('case_sig_loc', { l1: signal.line, c1: signal.column, l2: signal.end_line, c2: signal.end_column, sev: signal.severity });
+      const meta = make('div', undefined, 'signal-location');
+      meta.append(make('span', loc), make('code', t('case_sig_fp', { fp: signal.fingerprint.slice(0, 12) })));
+      card.append(head, make('p', I.translateSignalMessage(signal.message)), meta);
+      signals.append(card);
+    }
+
+    el('case-context').hidden = !item.question;
+    el('case-answer-display').replaceChildren();
+    if (item.question) {
+      el('case-question').textContent = I.translateQuestionPrompt(item.question.prompt);
+      el('case-question-state').textContent = item.question.status === 'pending' ? t('ctx_pending') : t('ctx_answered');
+      el('case-question-state').className = 'badge ' + (item.question.status === 'pending' ? 'amber' : 'teal');
+      el('case-answer-form').hidden = historical || item.question.status === 'answered';
+      el('case-answer-hint').textContent = historical
+        ? t('ctx_hint_hist')
+        : item.question.status === 'answered' ? t('ctx_hint_done') : '';
+      for (const statement of item.human_statements) {
+        el('case-answer-display').append(
+          make('blockquote', statement.text),
+          make('p', `${statement.actor} · ${statement.role} · ${date(statement.created_at)} · unverified`)
+        );
+      }
+      if (draft && item.question.status === 'answered' && el('case-text').value && item.human_statements[0]?.id !== 'statement-' + draft.id) {
+        const saved = make('details');
+        saved.append(make('summary', t('ctx_draft_saved')), make('pre', el('case-text').value));
+        el('case-answer-display').append(saved);
+      }
+    }
+
+    const limList = el('case-limitations');
+    limList.replaceChildren();
+    for (const lim of item.report.limitations || []) {
+      limList.append(make('li', I.translateLimitation(lim)));
+    }
+    el('case-limitations-card').hidden = !(item.report.limitations || []).length;
+
+    renderCoordinator(progress, historical);
+    renderAgentSection(item, historical);
     renderSourceReview(item);
     renderArgumentTrace(item);
-    renderCoordinator(progress, item.revision!==latestRevision);
-    el('case-json').textContent=JSON.stringify(item,null,2);view('case');controls();
-  }
-  async function openCase(id,revision) {
-    const result=await request('/v1/local-scans/'+encodeURIComponent(id)+(revision?'?revision='+revision:''));
-    const progress=await request('/v1/local-scans/'+encodeURIComponent(id)+'/coordinator?revision='+result.revision);
-    if(!revision)latestRevision=result.revision;renderCase(result,progress);
-  }
-  async function route() {
-    const [name,id]=location.hash.slice(1).split('/');notice('');
-    try {if(name==='case'&&/^scan-[a-f0-9]{64}$/.test(id||'')){await openCase(id);return;}
-      const active=Object.hasOwn(names,name)&&name!=='case'?name:'overview';view(active);
-      if(active==='overview')renderDashboard(await request('/v1/local-scans?limit=25'));
-      if(active==='history')await loadHistory();
-    }catch(error){notice(error.message,true);}
-  }
-  function choose(file) {
-    if(!file||!file.name.toLowerCase().endsWith('.py')||file.size>65536){selected=null;el('file-label').textContent='Elige un archivo .py de hasta 64 KiB';el('file-meta').textContent='UTF-8 · hasta 64 KiB · un archivo a la vez';notice('No se seleccionó un archivo válido.',true);}
-    else{selected=file;el('file-label').textContent=file.name;el('file-meta').textContent=file.size.toLocaleString('es')+' bytes · listo para analizar';notice('');}controls();
-  }
-  el('scan-file').onchange=event=>choose(event.target.files[0]);
-  el('drop-zone').ondragover=event=>{event.preventDefault();el('drop-zone').classList.add('dragging');};
-  el('drop-zone').ondragleave=()=>el('drop-zone').classList.remove('dragging');
-  el('drop-zone').ondrop=event=>{event.preventDefault();el('drop-zone').classList.remove('dragging');if(!busy)choose(event.dataTransfer.files.length===1?event.dataTransfer.files[0]:null);};
-  async function submitFile(file) {
-    const result=await request('/v1/local-scans?filename='+encodeURIComponent(file.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
-    history.replaceState(null,'','#case/'+result.id);await openCase(result.id);refreshCounts();
-  }
-  el('scan-form').onsubmit=event=>{event.preventDefault();if(selected)action(()=>submitFile(selected));};
-  for(const [id,enabled] of [['example-positive',true],['example-negative',false]])el(id).onclick=()=>action(()=>submitFile(new File([`# Ejemplo controlado; se analiza sin ejecutar.\nimport subprocess\nsubprocess.run('demo', shell=${enabled?'True':'False'}, check=False)\n`],enabled?'example_shell_enabled.py':'example_shell_disabled.py')));
-  el('history-search').oninput=renderHistory;el('refresh-history').onclick=()=>action(loadHistory);
-  el('history-previous').onclick=()=>action(()=>loadHistory(Math.max(0,offset-25)));
-  el('history-next').onclick=()=>action(()=>loadHistory(offset+25));
-  el('case-previous').onclick=()=>action(()=>openCase(current.id,current.revision-1));el('case-next').onclick=()=>action(()=>openCase(current.id,current.revision+1));el('case-latest').onclick=()=>action(()=>openCase(current.id));
-  el('case-answer-form').onsubmit=event=>{event.preventDefault();if(!current||current.revision!==latestRevision||current.question?.status!=='pending')return;
-    const body={actor:el('case-actor').value,role:el('case-role').value,text:el('case-text').value};if(Object.values(body).some(value=>!value.trim())){notice('Completa autor, rol y contexto con texto visible.',true);return;}
-    const fingerprint=JSON.stringify({id:current.id,...body});if(!draft||draft.fingerprint!==fingerprint)draft={id:crypto.randomUUID(),fingerprint};
-    const id=current.id;action(async()=>{await request('/v1/local-scans/'+encodeURIComponent(id)+'/answers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,submission_id:draft.id})});await openCase(id);draft=null;for(const key of ['case-actor','case-role','case-text'])el(key).value='';refreshCounts();});
-  };
-  el('coordinator-file').onchange=()=>{
-    const file=el('coordinator-file').files[0];
-    notice(file?.size>65536?'El archivo supera los 64 KiB permitidos.':'',true);
+
+    const legacyWrapper = el('case-legacy-tools');
+    legacyWrapper.hidden = !item.report.signals.length;
+    if (changed) legacyWrapper.open = !!(item.source_review || item.argument_investigation);
+
+    el('case-json').textContent = JSON.stringify(item, null, 2);
+    view('case');
     controls();
-  };
-  el('coordinator-form').onsubmit=event=>{
+  }
+
+  async function openCase(id, revision) {
+    const result = await request('/v1/local-scans/' + encodeURIComponent(id) + (revision ? '?revision=' + revision : ''));
+    const progress = await request('/v1/local-scans/' + encodeURIComponent(id) + '/coordinator?revision=' + result.revision);
+    if (!revision) latestRevision = result.revision;
+    renderCase(result, progress);
+  }
+
+  async function route() {
+    const [name, id] = location.hash.slice(1).split('/');
+    notice('');
+    try {
+      if (name === 'case' && /^scan-[a-f0-9]{64}$/.test(id || '')) { await openCase(id); return; }
+      const active = Object.hasOwn(viewKeys, name) && name !== 'case' ? name : 'overview';
+      view(active);
+      if (active === 'overview') renderDashboard(await request('/v1/local-scans?limit=25'));
+      if (active === 'history') await loadHistory();
+    } catch (error) {
+      notice(error.message, true);
+    }
+  }
+
+  function renderSelectedFile() {
+    if (selected) {
+      el('file-label').textContent = selected.name;
+      el('file-meta').textContent = t('new_ready_meta', { bytes: num(selected.size) });
+    } else {
+      el('file-label').textContent = t('new_drop_title');
+      el('file-meta').textContent = t('new_drop_meta');
+    }
+  }
+
+  function choose(file) {
+    if (!file || !file.name.toLowerCase().endsWith('.py') || file.size > 65536) {
+      selected = null;
+      el('file-label').textContent = t('new_invalid_label');
+      el('file-meta').textContent = t('new_drop_meta');
+      noticeKey('new_invalid_notice', true);
+    } else {
+      selected = file;
+      renderSelectedFile();
+      notice('');
+    }
+    controls();
+  }
+
+  el('scan-file').onchange = event => choose(event.target.files[0]);
+  el('drop-zone').ondragover = event => { event.preventDefault(); el('drop-zone').classList.add('dragging'); };
+  el('drop-zone').ondragleave = () => el('drop-zone').classList.remove('dragging');
+  el('drop-zone').ondrop = event => {
     event.preventDefault();
-    const file=el('coordinator-file').files[0], signal=el('coordinator-signal').value;
-    if(!file||file.size>65536||!signal||current?.revision!==latestRevision)return;
-    const id=current.id;
-    action(async()=>{
-      await request('/v1/local-scans/'+encodeURIComponent(id)+'/coordinator/'+encodeURIComponent(signal),
-                    {method:'PUT',headers:{'Content-Type':'application/octet-stream'},body:file});
+    el('drop-zone').classList.remove('dragging');
+    if (!busy) choose(event.dataTransfer.files.length === 1 ? event.dataTransfer.files[0] : null);
+  };
+
+  async function submitFile(file) {
+    const result = await request('/v1/local-scans?filename=' + encodeURIComponent(file.name), {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+    });
+    history.replaceState(null, '', '#case/' + result.id);
+    await openCase(result.id);
+    refreshCounts();
+  }
+
+  el('scan-form').onsubmit = event => { event.preventDefault(); if (selected) action(() => submitFile(selected)); };
+  for (const [id, enabled] of [['example-positive', true], ['example-negative', false]]) {
+    el(id).onclick = () => action(() => submitFile(new File(
+      [`# Controlled example; inspected statically without execution.\nimport subprocess\nsubprocess.run('demo', shell=${enabled ? 'True' : 'False'}, check=False)\n`],
+      enabled ? 'example_shell_enabled.py' : 'example_shell_disabled.py'
+    )));
+  }
+
+  el('history-search').oninput = renderHistory;
+  el('refresh-history').onclick = () => action(loadHistory);
+  el('history-previous').onclick = () => action(() => loadHistory(Math.max(0, offset - 25)));
+  el('history-next').onclick = () => action(() => loadHistory(offset + 25));
+  el('case-previous').onclick = () => action(() => openCase(current.id, current.revision - 1));
+  el('case-next').onclick = () => action(() => openCase(current.id, current.revision + 1));
+  el('case-latest').onclick = () => action(() => openCase(current.id));
+
+  el('case-answer-form').onsubmit = event => {
+    event.preventDefault();
+    if (!current || current.revision !== latestRevision || current.question?.status !== 'pending') return;
+    const body = { actor: el('case-actor').value, role: el('case-role').value, text: el('case-text').value };
+    if (Object.values(body).some(value => !value.trim())) { noticeKey('notice_fill_ctx', true); return; }
+    const fingerprint = JSON.stringify({ id: current.id, ...body });
+    if (!draft || draft.fingerprint !== fingerprint) draft = { id: crypto.randomUUID(), fingerprint };
+    const id = current.id;
+    action(async () => {
+      await request('/v1/local-scans/' + encodeURIComponent(id) + '/answers', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, submission_id: draft.id })
+      });
       await openCase(id);
+      draft = null;
+      for (const key of ['case-actor', 'case-role', 'case-text']) el(key).value = '';
+      refreshCounts();
     });
   };
-  el('case-review-file').onchange=event=>{
-    const file=event.target.files[0];reviewDraft=null;
-    reviewFile=file&&file.name.toLowerCase().endsWith('.py')&&file.size<=65536?file:null;
-    el('case-review-file-info').textContent=reviewFile?`${file.name} · ${file.size} bytes · listo para contrastar`:'Selecciona un .py de hasta 64 KiB.';controls();
+
+  el('coordinator-file').onchange = () => {
+    const file = el('coordinator-file').files[0];
+    if (file?.size > 65536) noticeKey('err_source_too_large', true);
+    else notice('');
+    controls();
   };
-  el('case-review-form').onsubmit=event=>{
-    event.preventDefault();if(!current||!reviewFile||current.source_review||current.revision!==latestRevision)return;
-    if(!reviewDraft)reviewDraft={id:crypto.randomUUID()};
-    const id=current.id,file=reviewFile,key=reviewDraft.id;
-    action(async()=>{await request('/v1/local-scans/'+encodeURIComponent(id)+'/verify?submission_id='+encodeURIComponent(key),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});await openCase(id);reviewFile=null;reviewDraft=null;el('case-review-file').value='';});
+
+  el('coordinator-form').onsubmit = event => {
+    event.preventDefault();
+    const file = el('coordinator-file').files[0];
+    const signal = el('coordinator-signal').value;
+    if (!file || file.size > 65536 || !signal || current?.revision !== latestRevision) return;
+    const id = current.id;
+    action(async () => {
+      await request('/v1/local-scans/' + encodeURIComponent(id) + '/coordinator/' + encodeURIComponent(signal), {
+        method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+      });
+      await openCase(id);
+      refreshCounts();
+    });
   };
-  el('case-trace-file').onchange=event=>{
-    const file=event.target.files[0];traceDraft=null;
-    traceFile=file&&file.name.toLowerCase().endsWith('.py')&&file.size<=65536?file:null;
-    el('case-trace-file-info').textContent=traceFile?`${file.name} · ${file.size} bytes · listo para investigar`:'Selecciona un .py de hasta 64 KiB.';controls();
+
+  el('agent-provider').onchange = () => {
+    el('agent-consent').checked = false;
+    loadProviderStatus(el('agent-provider').value);
+    renderProviderStatusText();
+    controls();
   };
-  el('case-trace-form').onsubmit=event=>{
-    event.preventDefault();if(!current||!traceFile||current.argument_investigation||current.revision!==latestRevision||!current.source_review?.decisions.every(item=>item.result==='pattern_reproduced'))return;
-    if(!traceDraft)traceDraft={id:crypto.randomUUID()};
-    const id=current.id,file=traceFile,key=traceDraft.id;
-    action(async()=>{await request('/v1/local-scans/'+encodeURIComponent(id)+'/trace?submission_id='+encodeURIComponent(key),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});await openCase(id);traceFile=null;traceDraft=null;el('case-trace-file').value='';});
+
+  el('agent-consent').onchange = () => controls();
+
+  el('agent-investigate-form').onsubmit = event => {
+    event.preventDefault();
+    const signal = el('agent-signal').value;
+    const provider = el('agent-provider').value;
+    const allowExternal = provider === 'gemini' && el('agent-consent').checked;
+    if (!signal || !current || current.revision !== latestRevision) return;
+    if (provider === 'gemini' && !allowExternal) { noticeKey('err_llm_consent_required', true); return; }
+    const id = current.id;
+    action(async () => {
+      await request('/v1/local-scans/' + encodeURIComponent(id) + '/agent/' + encodeURIComponent(signal) + '/investigate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, allow_external: allowExternal }),
+      });
+      el('agent-consent').checked = false;
+      await openCase(id);
+      refreshCounts();
+    });
   };
-  el('download-case').onclick=()=>{if(!current)return;const url=URL.createObjectURL(new Blob([JSON.stringify(current,null,2)],{type:'application/json'})),link=make('a');link.href=url;link.download=`sentinelforge-${short(current.id)}-r${current.revision}.json`;link.click();URL.revokeObjectURL(url);};
-  window.addEventListener('hashchange',route);
-  request('/health').then(()=>{el('connection').textContent='Conectado · local';}).catch(()=>{el('connection').textContent='Sin conexión';});
-  controls();route();
+
+  el('agent-verify-file').onchange = () => {
+    const file = el('agent-verify-file').files[0];
+    if (file?.size > 65536) noticeKey('err_source_too_large', true);
+    else notice('');
+    controls();
+  };
+
+  el('agent-verify-form').onsubmit = event => {
+    event.preventDefault();
+    const file = el('agent-verify-file').files[0];
+    const signal = el('agent-verify-signal').value;
+    if (!file || file.size > 65536 || !signal || current?.revision !== latestRevision) return;
+    const id = current.id;
+    action(async () => {
+      await request('/v1/local-scans/' + encodeURIComponent(id) + '/agent/' + encodeURIComponent(signal) + '/verify', {
+        method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+      });
+      el('agent-verify-file').value = '';
+      await openCase(id);
+      refreshCounts();
+    });
+  };
+
+  el('case-review-file').onchange = event => {
+    const file = event.target.files[0];
+    reviewDraft = null;
+    reviewFile = file && file.name.toLowerCase().endsWith('.py') && file.size <= 65536 ? file : null;
+    el('case-review-file-info').textContent = reviewFile
+      ? t('file_ready_review', { name: file.name, bytes: num(file.size) })
+      : t('file_pick_py');
+    controls();
+  };
+
+  el('case-review-form').onsubmit = event => {
+    event.preventDefault();
+    if (!current || !reviewFile || current.source_review || current.revision !== latestRevision) return;
+    if (!reviewDraft) reviewDraft = { id: crypto.randomUUID() };
+    const id = current.id, file = reviewFile, key = reviewDraft.id;
+    action(async () => {
+      await request('/v1/local-scans/' + encodeURIComponent(id) + '/verify?submission_id=' + encodeURIComponent(key), {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+      });
+      await openCase(id);
+      reviewFile = null;
+      reviewDraft = null;
+      el('case-review-file').value = '';
+    });
+  };
+
+  el('case-trace-file').onchange = event => {
+    const file = event.target.files[0];
+    traceDraft = null;
+    traceFile = file && file.name.toLowerCase().endsWith('.py') && file.size <= 65536 ? file : null;
+    el('case-trace-file-info').textContent = traceFile
+      ? t('file_ready_trace', { name: file.name, bytes: num(file.size) })
+      : t('file_pick_py');
+    controls();
+  };
+
+  el('case-trace-form').onsubmit = event => {
+    event.preventDefault();
+    if (!current || !traceFile || current.argument_investigation || current.revision !== latestRevision ||
+        !current.source_review?.decisions.every(item => item.result === 'pattern_reproduced')) return;
+    if (!traceDraft) traceDraft = { id: crypto.randomUUID() };
+    const id = current.id, file = traceFile, key = traceDraft.id;
+    action(async () => {
+      await request('/v1/local-scans/' + encodeURIComponent(id) + '/trace?submission_id=' + encodeURIComponent(key), {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+      });
+      await openCase(id);
+      traceFile = null;
+      traceDraft = null;
+      el('case-trace-file').value = '';
+    });
+  };
+
+  el('download-case').onclick = () => {
+    if (!current) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(current, null, 2)], { type: 'application/json' }));
+    const link = make('a');
+    link.href = url;
+    link.download = `sentinelforge-${short(current.id)}-r${current.revision}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  I.onChange(() => {
+    renderConnection();
+    el('view-name').textContent = t(viewKeys[activeView]);
+    renderSelectedFile();
+    if (lastNotice?.key) notice(t(lastNotice.key, lastNotice.vars), lastNotice.error, lastNotice.key, lastNotice.vars);
+    if (lastDashboard) renderDashboard(lastDashboard);
+    if (activeView === 'history' || rows.length) renderHistory();
+    if (activeView === 'case' && current && currentProgress) renderCase(current, currentProgress);
+    controls();
+  });
+
+  window.addEventListener('hashchange', route);
+  renderConnection();
+  request('/health')
+    .then(() => { connState = 'online'; renderConnection(); })
+    .catch(() => { connState = 'offline'; renderConnection(); });
+  controls();
+  route();
 })();
