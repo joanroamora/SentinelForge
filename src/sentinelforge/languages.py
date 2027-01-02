@@ -16,7 +16,14 @@ from typing import Literal, Protocol
 from pydantic import Field
 
 from .contracts import Contract
-from .local_scan import LocalScanError, LocalScanSignal, scan_source_bytes
+from .detectors import (
+    TREESITTER_LANGUAGES,
+    ProjectSignal,
+    scan_python_with_rulepack,
+    scan_treesitter_with_rulepack,
+)
+from .local_scan import LocalScanError
+from .rulepack import RulepackManifest, load_builtin_rulepack
 
 LanguageId = Literal[
     "python",
@@ -32,7 +39,7 @@ LanguageId = Literal[
 ]
 
 ManifestKind = Literal["manifest", "lockfile", "build", "container"]
-AnalyzerCoverage = Literal["ast_rules_active", "inventory_only"]
+AnalyzerCoverage = Literal["ast_rules_active", "secrets_only", "inventory_only"]
 
 
 @dataclass(frozen=True)
@@ -174,9 +181,9 @@ _MAX_DEP_NAMES = 60
 
 
 class FileAnalysisResult(Contract):
-    language: LanguageId
+    language: LanguageId | Literal["dockerfile"]
     status: Literal["COMPLETED", "ERROR"]
-    signals: list[LocalScanSignal] = Field(default_factory=list)
+    signals: list[ProjectSignal] = Field(default_factory=list)
     errors: list[LocalScanError] = Field(default_factory=list)
 
 
@@ -191,19 +198,51 @@ class LanguageAnalyzer(Protocol):
 
 
 class PythonAstAnalyzer:
-    """Active local Python AST analyzer reusing the isolated -I -S worker."""
+    """Active local Python AST analyzer driven by the active declarative rulepack."""
 
     language_id: LanguageId = "python"
     engine_name: str = "sentinelforge-python-ast"
-    rules: tuple[str, ...] = ("SF-PY-001",)
+
+    def __init__(self, rulepack: RulepackManifest | None = None) -> None:
+        self._rulepack = rulepack or load_builtin_rulepack()
+        self.rules: tuple[str, ...] = tuple(
+            rule.id for rule in self._rulepack.enabled_rules(kind="python_ast")
+        )
 
     def analyze(self, relative_path: str, content: bytes) -> FileAnalysisResult:
-        report = scan_source_bytes(relative_path, content)
+        status, signals, errors = scan_python_with_rulepack(
+            relative_path, content, self._rulepack
+        )
         return FileAnalysisResult(
             language="python",
-            status=report.status,
-            signals=report.signals,
-            errors=report.errors,
+            status=status,
+            signals=signals,
+            errors=errors,
+        )
+
+
+class TreeSitterAnalyzer:
+    """Isolated Tree-sitter AST analyzer for non-Python languages driven by the active rulepack."""
+
+    def __init__(self, language_id: LanguageId, rulepack: RulepackManifest | None = None) -> None:
+        self.language_id: LanguageId = language_id
+        self.engine_name: str = f"sentinelforge-treesitter-{language_id}"
+        self._rulepack = rulepack or load_builtin_rulepack()
+        self.rules: tuple[str, ...] = tuple(
+            rule.id
+            for rule in self._rulepack.enabled_rules(kind="treesitter_ast")
+            if language_id in rule.languages
+        )
+
+    def analyze(self, relative_path: str, content: bytes) -> FileAnalysisResult:
+        status, signals, errors = scan_treesitter_with_rulepack(
+            self.language_id, relative_path, content, self._rulepack
+        )
+        return FileAnalysisResult(
+            language=self.language_id,
+            status=status,
+            signals=signals,
+            errors=errors,
         )
 
 
@@ -226,7 +265,20 @@ class AnalyzerRegistry:
         return tuple(self._by_language)
 
 
-DEFAULT_ANALYZERS = AnalyzerRegistry((PythonAstAnalyzer(),))
+def build_registry_for_rulepack(rulepack: RulepackManifest | None = None) -> AnalyzerRegistry:
+    """Build the active AST analyzer registry across all 10 languages for a given rulepack."""
+    pack = rulepack or load_builtin_rulepack()
+    analyzers: list[LanguageAnalyzer] = []
+    if pack.enabled_rules(kind="python_ast"):
+        analyzers.append(PythonAstAnalyzer(pack))
+    ts_rules = pack.enabled_rules(kind="treesitter_ast")
+    for lang_id in TREESITTER_LANGUAGES:
+        if any(lang_id in rule.languages for rule in ts_rules):
+            analyzers.append(TreeSitterAnalyzer(lang_id, pack))  # type: ignore[arg-type]
+    return AnalyzerRegistry(tuple(analyzers))
+
+
+DEFAULT_ANALYZERS = build_registry_for_rulepack()
 
 
 class LanguageSummary(Contract):

@@ -1,26 +1,21 @@
 # Backlog técnico y de producto — SentinelForge AI
 
 Estado base: rama `main` tras PR #10 (`48dc15c`).  
-El **Paso 1** (*Escaneo de proyecto / directorio local + ZIP seguro + arquitectura base de 10 lenguajes, manifiestos y jerarquía*) está implementado en la rama `feature/project-dir-zip-scan` ([ADR 0029](adr/0029-escaneo-proyecto-directorio-y-zip.md), [ADR 0030](adr/0030-arquitectura-multilenguaje-y-manifiestos.md)).
+En el **PR consolidado (`feature/project-dir-zip-scan`)** quedan completados:
+- **Paso 1:** Escaneo seguro de directorios y archivos `.zip` en memoria + arquitectura base de 10 lenguajes, manifiestos y jerarquía ([ADR 0029](adr/0029-escaneo-proyecto-directorio-y-zip.md), [ADR 0030](adr/0030-arquitectura-multilenguaje-y-manifiestos.md)).
+- **Paso 2A completo:** Gestor de *rulepacks* declarativos actualizables con SHA-256, anti-ReDoS y *rollback* atómico + **50 reglas** con AST real en los **10 lenguajes objetivo** (Python AST + Tree-sitter aislado), secretos redactados transversales y reglas `Dockerfile` ([ADR 0031](adr/0031-rulepacks-actualizables-y-reglas-transversales.md), [ADR 0032](adr/0032-motor-ast-multilenguaje-treesitter.md)).
 
-Este documento registra los **3 pasos siguientes** acordados para evolucionar el motor desde la arquitectura base hasta un piloto comercial multilenguaje auditable, respetando el método iterativo de `AGENTS.md` (una fase a la vez, con pruebas, documentación y ADR).
+Este documento registra las fases siguientes acordadas para evolucionar el motor hacia un piloto comercial auditable, respetando el método iterativo de `AGENTS.md` (una fase a la vez, con pruebas, documentación y ADR).
 
 ---
 
-## Paso 2 — Activar las 5 familias de reglas críticas + parsers AST multilenguaje (Tree-sitter / adaptadores)
+## Paso 2B — SCA de dependencias (CVE/OSV) y feeds firmados de *rulepacks*
 
-**Objetivo:** llenar el registro `AnalyzerRegistry` (ya preparado en `src/sentinelforge/languages.py`) pasando de 1 regla en Python a **5 familias críticas de seguridad** (F1 inyección de comandos, F2 ejecución dinámica, F3 deserialización insegura, F4 inyección SQL por concatenación, F5 secretos/TLS débil + `Dockerfile`) y activar parsers AST reales en los 10 lenguajes.
+**Objetivo:** cruzar las dependencias ya extraídas en `ProjectTopology.manifests` con bases de vulnerabilidades conocidas y habilitar actualizaciones remotas firmadas bajo consentimiento explícito.
 
-### Vía 2A — Motor AST multilenguaje con Tree-sitter + reglas propias en `.venv` *(requiere autorización para instalar `tree-sitter` y gramáticas en `.venv`)*
-- Ampliar primero `PythonAstAnalyzer` a las 5 familias (`SF-PY-001`..`SF-PY-005`) + analizador estático de `Dockerfile`.
-- Implementar `TreeSitterAnalyzer` bajo el protocolo `LanguageAnalyzer` para activar las 5 familias por oleadas:
-  - Oleada 1: **JavaScript / TypeScript** + **Go** + **Java**
-  - Oleada 2: **C#**, **PHP**, **Ruby**, **Rust**, **C/C++**
-- Corpus sintético etiquetado y corroborador independiente por cada familia de regla.
-
-### Vía 2B — Adaptadores SCA/SAST sobre los manifiestos ya detectados *(requiere autorización para instalar en `.venv` o usar contenedor)*
-- **SCA de dependencias:** cruzar las dependencias ya extraídas en `ProjectTopology.manifests` con **pip-audit** / OSV (o Trivy en contenedor) para detectar CVEs reales.
-- **SAST complementario:** adaptador normalizado para **Bandit** (Python) y, más adelante, **Semgrep** / **Gitleaks**.
+- **SCA de dependencias:** cruzar manifiestos/lockfiles con **OSV** (paquete offline actualizable) o **pip-audit** / Trivy en contenedor para detectar CVEs reales *(requiere autorización para herramientas/red externa)*.
+- **Feeds remotos firmados:** verificación criptográfica Ed25519 para *rulepacks* descargados con `--allow-external`, manteniendo modo offline por defecto.
+- **Corroboración y trazado multi-familia:** extender el verificador independiente y el corpus sintético etiquetado más allá de `SF-PY-001`.
 
 **Criterio de salida:** fixture vulnerable conocida + fixture segura + normalización con huellas estables + pruebas de entradas manipuladas/no confiables + ADR.
 

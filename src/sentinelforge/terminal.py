@@ -93,12 +93,22 @@ _SKIP_REASONS = {
     "symlink_skipped": "enlace simbólico omitido",
     "non_regular_file": "archivo especial omitido",
     "file_too_large": "supera 64 KiB",
-    "file_limit_exceeded": "supera límite de 100 archivos .py",
+    "file_limit_exceeded": "supera límite de 100 archivos elegibles",
     "project_size_limit": "supera límite total de 2 MiB",
     "depth_limit_exceeded": "supera profundidad máxima",
     "invalid_path": "ruta no válida omitida",
     "read_error": "error de lectura",
     "scan_timeout_budget": "límite de tiempo del proyecto alcanzado",
+}
+_FAMILY_LABELS = {
+    "F1_COMMAND_INJECTION": "F1 Inyección de comandos",
+    "F2_DYNAMIC_EXEC": "F2 Ejecución dinámica",
+    "F3_UNSAFE_DESERIALIZATION": "F3 Deserialización insegura",
+    "F4_SQL_INJECTION": "F4 Inyección SQL",
+    "F5_WEAK_CRYPTO_TLS": "F5 Criptografía / TLS débil",
+    "F6_XSS_AND_MEMORY": "F6 XSS / Memoria insegura",
+    "SEC_SECRETS": "Secretos redactados",
+    "INFRA_DOCKERFILE": "Infraestructura Dockerfile",
 }
 
 
@@ -215,6 +225,44 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         if not data:
             term.print(" No hay expedientes. Empieza con: sentinelforge scan archivo.py")
     elif isinstance(data, dict) and data.get("report_type") in {
+        "rulepack_status", "rulepack_verify", "rulepack_install", "rulepack_rollback",
+    }:
+        status_block = data.get("status", data)
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        if data["report_type"] == "rulepack_verify":
+            rows.add_row("Archivo verificado", safe_text(data["source_label"]))
+            rows.add_row("Integridad", Text("VALIDO (esquema + SHA-256 + anti-ReDoS)", style="bold cyan"))
+            title = "Verificación de rulepack · sin activar cambios"
+        elif data["report_type"] in {"rulepack_install", "rulepack_rollback"}:
+            rows.add_row("Acción", data["action"])
+            if data.get("previous_version"):
+                rows.add_row("Versión anterior", safe_text(data["previous_version"]))
+            title = (
+                "Instalación de rulepack declarativo"
+                if data["report_type"] == "rulepack_install"
+                else "Rollback de rulepack declarativo"
+            )
+        else:
+            rows.add_row("Origen activo", status_block["active_source"])
+            title = "Rulepack declarativo activo · offline-first"
+        rows.add_row("Paquete", f"{status_block['pack_id']}@{status_block['pack_version']}")
+        rows.add_row("SHA-256", status_block["pack_sha256"])
+        rows.add_row(
+            "Reglas activas",
+            f"{status_block['enabled_rules']} / {status_block['total_rules']}",
+        )
+        families = status_block.get("rules_by_family") or {}
+        if families:
+            fam_summary = ", ".join(
+                f"{_FAMILY_LABELS.get(k, k)} ({v})" for k, v in families.items()
+            )
+            rows.add_row("Familias", fam_summary)
+        if status_block.get("can_rollback") and status_block.get("rollback_target"):
+            rows.add_row("Rollback disponible", safe_text(status_block["rollback_target"]))
+        term.print(Panel(rows, title=title, border_style="cyan", padding=(1, 2)))
+    elif isinstance(data, dict) and data.get("report_type") in {
         "local_project_case", "local_project_scan",
     }:
         report = data.get("report", data)
@@ -222,7 +270,7 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         style = "red" if state == "ERROR" else "yellow" if state == "PARTIAL" else "cyan"
         kind_label = "Archivo ZIP (en memoria)" if report["input_kind"] == "zip" else "Directorio local"
         if state == "ERROR":
-            state_detail = "ERROR (ningún archivo .py pudo completarse sin fallo técnico)"
+            state_detail = "ERROR (ningún archivo elegible pudo completarse sin fallo técnico)"
         elif state == "PARTIAL":
             state_detail = (
                 f"PARTIAL ({report['total_signals']} señal(es), "
@@ -230,7 +278,7 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
                 f"{report['skipped_total']} omitido(s))"
             )
         else:
-            state_detail = "COMPLETED (sin coincidencias en SF-PY-001; no garantiza seguridad)"
+            state_detail = "COMPLETED (sin coincidencias en el rulepack activo; no garantiza seguridad)"
         info = Table.grid(padding=(0, 3))
         info.add_column(style="dim")
         info.add_column(overflow="fold")
@@ -241,21 +289,27 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
             "Motor",
             f"{report['detector']} v{report['detector_version']} · Python {report['python_version']}",
         )
+        rp_sha = (report.get("rulepack_sha256") or "")[:12]
+        rp_label = f"{report.get('rulepack_id', 'sentinelforge-core')}@{report.get('rulepack_version', '1.0.0')}"
+        if rp_sha:
+            rp_label += f" · sha256:{rp_sha}"
+        info.add_row("Rulepack", rp_label)
+        rules_list = report.get("rules") or []
         info.add_row(
             "Reglas evaluadas",
-            ", ".join(report["rules"])
-            + " (shell=True literal en subprocess.run/Popen/call/check_call/check_output)",
+            f"{len(rules_list)} regla(s): " + ", ".join(rules_list[:12])
+            + (" ..." if len(rules_list) > 12 else ""),
         )
-        info.add_row("Modo", "Solo lectura AST · sin extracción a disco · sin ejecución · sin LLM")
+        info.add_row("Modo", "Solo lectura · sin extracción a disco · sin ejecución · sin LLM")
         info.add_row(
-            "Archivos .py",
+            "Archivos revisados",
             f"{report['files_scanned']} revisados · {report['files_with_signals']} con señales · "
             f"{report['files_with_errors']} con errores",
         )
         info.add_row(
             "Omitidos / otros",
             f"{report['skipped_total']} omitido(s) · "
-            f"{report['non_python_files_ignored']} archivo(s) no Python fuera de alcance",
+            f"{report['non_python_files_ignored']} archivo(s) fuera de alcance",
         )
         info.add_row(
             "Bytes revisados",
@@ -275,14 +329,15 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
             topo_blocks = []
             if langs:
                 lt = Table(box=box.SIMPLE, expand=True, header_style="bold cyan")
-                for col in ("Lenguaje", "Detectados", "Analizados AST", "Cobertura"):
+                for col in ("Lenguaje", "Detectados", "Revisados", "Cobertura"):
                     lt.add_column(col, overflow="fold")
                 for entry in langs:
-                    cov = (
-                        "AST activo (" + ", ".join(entry["active_rules"]) + ")"
-                        if entry["coverage"] == "ast_rules_active"
-                        else "Solo inventario (sin reglas AST aún)"
-                    )
+                    if entry["coverage"] == "ast_rules_active":
+                        cov = f"AST + secretos ({len(entry['active_rules'])} reglas AST)"
+                    elif entry["coverage"] == "secrets_only":
+                        cov = f"Secretos redactados ({len(entry['active_rules'])} reglas · sin AST aún)"
+                    else:
+                        cov = "Solo inventario (sin reglas activas)"
                     lt.add_row(
                         safe_text(entry["display_name"]),
                         str(entry["files_detected"]),
@@ -324,20 +379,31 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         if flagged:
             lines = []
             for file_item in flagged:
-                lines.append(Text(safe_text(file_item["relative_path"]), style="bold cyan"))
+                lang_tag = file_item.get("language", "python")
+                lines.append(
+                    Text(f"{safe_text(file_item['relative_path'])} ({lang_tag})", style="bold cyan")
+                )
                 for signal in file_item["signals"]:
                     loc = (
                         f"línea {signal['line']}:{signal['column']} -> "
                         f"{signal['end_line']}:{signal['end_column']}"
                     )
+                    sev = str(signal.get("severity", "warning")).upper()
+                    cwe = signal.get("cwe", "")
+                    cwe_part = f" · {cwe}" if cwe else ""
+                    sig_style = "red" if sev == "CRITICAL" else "yellow"
                     lines.append(
                         Text(
-                            f"  - [{signal['rule_id']}] {signal['call']} · {loc} · "
-                            f"huella {signal['fingerprint'][:12]} (sin verificar)",
-                            style="yellow",
+                            f"  - [{signal['rule_id']} · {sev}{cwe_part}] {signal['call']} · "
+                            f"{loc} · huella {signal['fingerprint'][:12]} (sin verificar)",
+                            style=sig_style,
                         )
                     )
                     lines.append(Text("    " + safe_text(signal["message"]), style="dim"))
+                    if signal.get("remediation"):
+                        lines.append(
+                            Text("    Mitigación: " + safe_text(signal["remediation"]), style="dim")
+                        )
                 lines.append(Text(""))
             term.print(
                 Panel(Group(*lines[:-1]), title="Hallazgos por archivo · riesgo sin verificar",
@@ -348,16 +414,16 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
                 Panel(
                     Group(
                         Text(
-                            f"Se revisaron {report['files_scanned']} archivo(s) .py buscando "
-                            "shell=True literal en llamadas reconocidas a subprocess."
+                            f"Se revisaron {report['files_scanned']} archivo(s) elegible(s) "
+                            f"con el rulepack {rp_label}."
                         ),
-                        Text("No se encontraron coincidencias para SF-PY-001.", style="bold cyan"),
+                        Text("No se encontraron coincidencias en las reglas activas.", style="bold cyan"),
                         Text(
-                            "Esto NO revisa dependencias, secretos, Docker ni garantiza seguridad.",
+                            "Esto NO revisa CVEs de dependencias ni flujo entre archivos, ni garantiza seguridad.",
                             style="dim",
                         ),
                     ),
-                    title="Sin coincidencias en SF-PY-001",
+                    title="Sin coincidencias en el rulepack activo",
                     border_style="cyan",
                 )
             )

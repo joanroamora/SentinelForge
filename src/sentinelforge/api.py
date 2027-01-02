@@ -27,6 +27,7 @@ from .monitor import (
 )
 from .project_scan import MAX_ZIP_BYTES, ProjectScanCase, ProjectScanError, normalize_archive_label
 from .repository import ReportConflictError
+from .rulepack import RulepackError, RulepackStatus
 from .scan_case import ScanAnswerReceipt, ScanCase
 from .service import AnalysisService
 from .simulation import SimulationStartRequest, SimulationTrace
@@ -110,6 +111,13 @@ def create_app(
                 content.extend(chunk)
             yield bytes(content)
 
+    @app.get("/v1/rules/status", response_model=RulepackStatus)
+    def rulepack_status_endpoint() -> RulepackStatus:
+        try:
+            return app.state.analysis_service.get_rulepack_status()
+        except RulepackError as error:
+            raise HTTPException(status_code=error.http_status, detail=error.code) from error
+
     @app.post("/v1/project-scans", response_model=ProjectScanCase)
     async def project_scan_upload(
         request: Request, filename: str = Query(max_length=255)
@@ -123,7 +131,7 @@ def create_app(
                 return await run_in_threadpool(
                     app.state.analysis_service.create_zip_scan, label, bytes(content)
                 )
-            except ProjectScanError as error:
+            except (ProjectScanError, RulepackError) as error:
                 raise HTTPException(status_code=error.http_status, detail=error.code) from error
 
     @app.get("/v1/project-scans", response_model=list[ProjectScanCase])

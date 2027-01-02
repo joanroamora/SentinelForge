@@ -17,6 +17,7 @@ from .llm.demo import demo_harness, run_demo
 from .local_source import LocalSourceError
 from .monitor import MonitorAnswerRequest, MonitorConflictError
 from .project_scan import ProjectScanError
+from .rulepack import RulepackError
 from .service import AnalysisService
 from .simulation import DemoFixtureId
 from .source_review import SourceReviewError
@@ -201,7 +202,7 @@ def scan_dir(
                 case = AnalysisService().create_directory_scan(directory)
         else:
             case = AnalysisService().create_directory_scan(directory)
-    except (ProjectScanError, LocalSourceError) as error:
+    except (ProjectScanError, LocalSourceError, RulepackError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(code=2) from error
     emit(case, output)
@@ -221,12 +222,66 @@ def scan_zip(
                 case = AnalysisService().create_local_zip_scan(file)
         else:
             case = AnalysisService().create_local_zip_scan(file)
-    except (ProjectScanError, LocalSourceError) as error:
+    except (ProjectScanError, LocalSourceError, RulepackError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(code=2) from error
     emit(case, output)
     if case.status == "ERROR":
         raise typer.Exit(code=2)
+
+
+@app.command()
+def rules_status(
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Muestra el rulepack declarativo activo, su SHA-256 y las familias de reglas habilitadas."""
+    try:
+        result = AnalysisService().get_rulepack_status()
+    except RulepackError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+
+
+@app.command()
+def rules_verify(
+    file: str,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Verifica esquema, SHA-256 y regex anti-ReDoS de un rulepack JSON local sin instalarlo."""
+    try:
+        result = AnalysisService().verify_rulepack_file(file)
+    except RulepackError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+
+
+@app.command()
+def rules_install(
+    file: str,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Valida e instala atómicamente un rulepack JSON local con soporte de rollback."""
+    try:
+        result = AnalysisService().install_rulepack_file(file)
+    except RulepackError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+
+
+@app.command()
+def rules_rollback(
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Revierte atómicamente al rulepack anterior o al paquete integrado."""
+    try:
+        result = AnalysisService().rollback_rulepack()
+    except RulepackError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
 
 
 @app.command()

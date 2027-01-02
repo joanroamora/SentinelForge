@@ -1,8 +1,9 @@
 """Bounded multi-file project scanning over local directories and untrusted ZIP archives.
 
 Never extracts archives to disk, never follows symlinks, never reads hidden/.env files,
-and never imports or executes scanned code. Uses AnalyzerRegistry for pluggable AST modules
-and records detected languages, package manifests, and directory hierarchy across 10 ecosystems.
+and never imports or executes scanned code. Uses the active declarative Rulepack and
+AnalyzerRegistry to run Python AST families (F1-F5), cross-language redacted secret
+detection across all 10 target languages, and Dockerfile static checks.
 """
 
 from __future__ import annotations
@@ -24,9 +25,13 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, Field, model_validator
 
 from .contracts import Contract
+from .detectors import (
+    ProjectSignal,
+    scan_dockerfile_with_rulepack,
+    scan_secrets_with_rulepack,
+)
 from .languages import (
     ALL_IGNORED_DIRS,
-    DEFAULT_ANALYZERS,
     LANGUAGES_BY_ID,
     AnalyzerRegistry,
     LanguageAnalyzer,
@@ -34,6 +39,7 @@ from .languages import (
     LanguageSummary,
     PackageManifestInfo,
     ProjectTopology,
+    build_registry_for_rulepack,
     detect_language,
     detect_manifest,
     extract_manifest_dependencies,
@@ -41,7 +47,6 @@ from .languages import (
 from .local_scan import (
     DETECTOR_VERSION,
     LocalScanError,
-    LocalScanSignal,
 )
 from .local_source import (
     _RESERVED_NAMES,
@@ -52,6 +57,7 @@ from .local_source import (
     _load_local_data,
     _signature,
 )
+from .rulepack import RulepackManifest, load_active_rulepack
 
 MAX_ZIP_BYTES = 2 * 1024 * 1024
 MAX_PROJECT_BYTES = 2 * 1024 * 1024
@@ -93,13 +99,14 @@ _INCOMPLETE_SKIP_REASONS = frozenset({
 })
 
 PROJECT_LIMITATIONS = (
-    "Inspecciona hasta 100 archivos con analizador activo de hasta 64 KiB cada uno (máximo 2 MiB en total).",
-    "Arquitectura preparada para 10 lenguajes y manifiestos; hoy solo Python tiene reglas AST activas (SF-PY-001).",
-    "Los otros 9 lenguajes se registran como inventario de arquitectura y manifiestos, sin reglas AST activas todavía.",
+    "Inspecciona hasta 100 archivos elegibles (10 lenguajes y Dockerfile) de hasta 64 KiB cada uno (máximo 2 MiB en total).",
+    "Evalúa reglas AST locales en los 10 lenguajes objetivo (Python AST + Tree-sitter aislado) y secretos redactados transversales.",
+    "Dockerfile evalúa reglas estáticas de imagen base, usuario root, descarga a shell y secretos literales en ENV/ARG.",
+    "Los secretos detectados se redactan estrictamente: nunca se guarda ni se muestra el valor del secreto en informes o SQLite.",
     "No realiza flujo de datos entre archivos ni consulta bases CVE externas para las dependencias listadas.",
     "Omite directorios ocultos (como .git, .venv, .env) y dependencias/compilados (node_modules, target, vendor, bin, obj).",
     "No extrae archivos ZIP a disco, no sigue enlaces simbólicos y nunca importa ni ejecuta código del proyecto.",
-    "Cero señales significa sin coincidencias en las reglas activas sobre los archivos revisados, no que el proyecto sea seguro.",
+    "Cero señales significa sin coincidencias en las reglas activas del rulepack sobre los archivos revisados, no que el proyecto sea seguro.",
 )
 
 
@@ -114,11 +121,11 @@ class ProjectScanError(ValueError):
 
 class ProjectFileResult(Contract):
     relative_path: str
-    language: LanguageId = "python"
+    language: LanguageId | Literal["dockerfile"] = "python"
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     size_bytes: int = Field(ge=0, le=MAX_SOURCE_BYTES, strict=True)
     status: Literal["COMPLETED", "ERROR"]
-    signals: list[LocalScanSignal] = Field(default_factory=list)
+    signals: list[ProjectSignal] = Field(default_factory=list)
     errors: list[LocalScanError] = Field(default_factory=list)
 
 
@@ -128,17 +135,20 @@ class ProjectSkippedEntry(Contract):
 
 
 class ProjectScanReport(Contract):
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0", "1.1"] = "1.1"
     report_type: Literal["local_project_scan"] = "local_project_scan"
     is_demo: Literal[False] = False
     input_kind: Literal["directory", "zip"]
     project_label: str
     artifact_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     scan_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
-    detector: Literal["sentinelforge-python-ast"] = "sentinelforge-python-ast"
-    detector_version: Literal["1.8"] = DETECTOR_VERSION
+    detector: str = "sentinelforge-rulepack-engine"
+    detector_version: str = DETECTOR_VERSION
     python_version: str = Field(default_factory=platform.python_version)
-    rules: list[Literal["SF-PY-001"]] = Field(default_factory=lambda: ["SF-PY-001"])
+    rulepack_id: str = "sentinelforge-core"
+    rulepack_version: str = "1.0.0"
+    rulepack_sha256: str = Field(default="", pattern=r"^(?:|[0-9a-f]{64})$")
+    rules: list[str] = Field(default_factory=list)
     status: Literal["COMPLETED", "PARTIAL", "ERROR"]
     files_scanned: int = Field(ge=0, strict=True)
     files_with_signals: int = Field(ge=0, strict=True)
@@ -166,7 +176,7 @@ class ProjectScanReport(Contract):
 
 
 class ProjectScanCase(Contract):
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0", "1.1"] = "1.1"
     report_type: Literal["local_project_case"] = "local_project_case"
     is_demo: Literal[False] = False
     id: str = Field(pattern=r"^proj-[0-9a-f]{64}$")
@@ -212,6 +222,11 @@ def _is_valid_segment(part: str, *, allow_hidden: bool = False) -> bool:
     if part.endswith((".", " ")):
         return False
     return part.split(".", 1)[0].rstrip(" ").upper() not in _RESERVED_NAMES
+
+
+def _is_dockerfile_path(relative_path: str) -> bool:
+    name = PurePosixPath(relative_path).name.lower()
+    return name == "dockerfile" or name.startswith("dockerfile.")
 
 
 def normalize_archive_label(filename: str) -> str:
@@ -359,20 +374,33 @@ class _TopologyCollector:
             )
         )
 
-    def build(self, registry: AnalyzerRegistry) -> ProjectTopology:
+    def build(
+        self, registry: AnalyzerRegistry, secret_rule_ids: list[str]
+    ) -> ProjectTopology:
         summaries: list[LanguageSummary] = []
         ordered = sorted(self.detected.items(), key=lambda pair: (-pair[1], pair[0]))
         for lang_id, count in ordered:
             spec = LANGUAGES_BY_ID[lang_id]
             analyzer = registry.for_language(lang_id)
+            if analyzer is not None:
+                coverage: Literal["ast_rules_active", "secrets_only", "inventory_only"] = (
+                    "ast_rules_active"
+                )
+                active_rules = list(analyzer.rules)
+            elif secret_rule_ids:
+                coverage = "secrets_only"
+                active_rules = list(secret_rule_ids)
+            else:
+                coverage = "inventory_only"
+                active_rules = []
             summaries.append(
                 LanguageSummary(
                     language=lang_id,
                     display_name=spec.display_name,
                     files_detected=count,
                     files_analyzed=self.analyzed[lang_id],
-                    coverage="ast_rules_active" if analyzer else "inventory_only",
-                    active_rules=list(analyzer.rules) if analyzer else [],
+                    coverage=coverage,
+                    active_rules=active_rules,
                 )
             )
         return ProjectTopology(
@@ -384,6 +412,18 @@ class _TopologyCollector:
         )
 
 
+def _resolve_runtime(
+    registry: AnalyzerRegistry | None,
+    rulepack: RulepackManifest | None,
+) -> tuple[AnalyzerRegistry, RulepackManifest, bool]:
+    active_pack = rulepack or load_active_rulepack()
+    custom_registry = registry is not None
+    active_registry = (
+        registry if registry is not None else build_registry_for_rulepack(active_pack)
+    )
+    return active_registry, active_pack, custom_registry
+
+
 def _finalize_project_report(
     *,
     input_kind: Literal["directory", "zip"],
@@ -392,6 +432,7 @@ def _finalize_project_report(
     files: list[ProjectFileResult],
     skipped: _SkippedCollector,
     topology: ProjectTopology,
+    rulepack: RulepackManifest,
     non_python_ignored: int,
     total_bytes: int,
 ) -> ProjectScanReport:
@@ -405,10 +446,13 @@ def _finalize_project_report(
     else:
         status = "COMPLETED"
 
+    enabled_rule_ids = [rule.id for rule in rulepack.enabled_rules()]
     scan_fingerprint = _fingerprint([
         DETECTOR_VERSION,
         platform.python_version(),
-        "SF-PY-001",
+        rulepack.pack_id,
+        rulepack.pack_version,
+        rulepack.pack_sha256,
         input_kind,
         project_label,
         artifact_sha256,
@@ -418,6 +462,10 @@ def _finalize_project_report(
         project_label=project_label,
         artifact_sha256=artifact_sha256,
         scan_fingerprint=scan_fingerprint,
+        rulepack_id=rulepack.pack_id,
+        rulepack_version=rulepack.pack_version,
+        rulepack_sha256=rulepack.pack_sha256,
+        rules=enabled_rule_ids,
         status=status,
         files_scanned=len(files),
         files_with_signals=files_with_signals,
@@ -432,19 +480,40 @@ def _finalize_project_report(
     )
 
 
-def _scan_with_analyzer(
-    rel_path: str, content: bytes, analyzer: LanguageAnalyzer
+def _analyze_candidate(
+    *,
+    rel_path: str,
+    content: bytes,
+    language: LanguageId | Literal["dockerfile"],
+    analyzer: LanguageAnalyzer | None,
+    rulepack: RulepackManifest,
 ) -> ProjectFileResult:
-    outcome = analyzer.analyze(rel_path, content)
     digest = hashlib.sha256(content).hexdigest()
+    signals: list[ProjectSignal] = []
+    errors: list[LocalScanError] = []
+    status: Literal["COMPLETED", "ERROR"] = "COMPLETED"
+
+    if language == "dockerfile":
+        signals.extend(scan_dockerfile_with_rulepack(rel_path, content, rulepack))
+        signals.extend(scan_secrets_with_rulepack(rel_path, content, rulepack))
+    elif analyzer is not None:
+        outcome = analyzer.analyze(rel_path, content)
+        status = outcome.status
+        signals.extend(outcome.signals)
+        errors.extend(outcome.errors)
+        signals.extend(scan_secrets_with_rulepack(rel_path, content, rulepack))
+    else:
+        signals.extend(scan_secrets_with_rulepack(rel_path, content, rulepack))
+
+    signals.sort(key=lambda item: (item.line, item.column, item.rule_id))
     return ProjectFileResult(
         relative_path=rel_path,
-        language=outcome.language,
+        language=language,
         sha256=digest,
         size_bytes=len(content),
-        status=outcome.status,
-        signals=outcome.signals,
-        errors=outcome.errors,
+        status=status,
+        signals=signals,
+        errors=errors,
     )
 
 
@@ -452,18 +521,22 @@ def scan_local_directory(
     root: Path,
     relative_path: str = ".",
     *,
-    registry: AnalyzerRegistry = DEFAULT_ANALYZERS,
+    registry: AnalyzerRegistry | None = None,
+    rulepack: RulepackManifest | None = None,
 ) -> ProjectScanReport:
-    """Walk an authorized local directory safely, map topology, and run active AST analyzers."""
+    """Walk an authorized local directory safely, map topology, and run active rulepack checks."""
+    active_registry, active_pack, _ = _resolve_runtime(registry, rulepack)
+    secret_rule_ids = [rule.id for rule in active_pack.enabled_rules(kind="regex_secret")]
+    docker_rules_active = bool(active_pack.enabled_rules(kind="dockerfile_rule"))
     label, target = _resolve_target_directory(root, relative_path)
     skipped = _SkippedCollector()
     topology = _TopologyCollector()
-    candidates: list[tuple[str, Path, LanguageAnalyzer]] = []
-    non_analyzed = 0
+    candidates: list[tuple[str, Path, LanguageId | Literal["dockerfile"], LanguageAnalyzer | None]] = []
+    out_of_scope = 0
     deadline = time.monotonic() + MAX_PROJECT_SCAN_SECONDS
 
     def walk(current: Path, prefix: tuple[str, ...]) -> None:
-        nonlocal non_analyzed
+        nonlocal out_of_scope
         try:
             entries = sorted(os.scandir(current), key=lambda e: e.name)
         except OSError:
@@ -513,9 +586,15 @@ def scan_local_directory(
             lang = detect_language(rel_path)
             if lang is not None:
                 topology.record_language(lang)
-            analyzer = None if lang is None else registry.for_language(lang)
-            if analyzer is None:
-                non_analyzed += 1
+            analyzer = None if lang is None else active_registry.for_language(lang)
+            is_docker = _is_dockerfile_path(rel_path) and (docker_rules_active or bool(secret_rule_ids))
+            eligible_lang: LanguageId | Literal["dockerfile"] | None = (
+                "dockerfile"
+                if is_docker
+                else lang if (analyzer is not None or (lang is not None and secret_rule_ids)) else None
+            )
+            if eligible_lang is None:
+                out_of_scope += 1
                 continue
             if not _is_valid_segment(name) or _has_bad_chars(name):
                 skipped.add(rel_path, "invalid_path")
@@ -523,14 +602,14 @@ def scan_local_directory(
             if meta.st_size > MAX_SOURCE_BYTES:
                 skipped.add(rel_path, "file_too_large")
                 continue
-            candidates.append((rel_path, Path(entry.path), analyzer))
+            candidates.append((rel_path, Path(entry.path), eligible_lang, analyzer))
 
     walk(target, ())
     files: list[ProjectFileResult] = []
     manifest_rows: list[tuple[str, str]] = []
     total_bytes = 0
 
-    for rel_path, file_path, analyzer in candidates:
+    for rel_path, file_path, file_lang, analyzer in candidates:
         if len(files) >= MAX_PROJECT_FILES:
             skipped.add(rel_path, "file_limit_exceeded")
             continue
@@ -550,18 +629,25 @@ def scan_local_directory(
         if total_bytes + len(content) > MAX_PROJECT_BYTES:
             skipped.add(rel_path, "project_size_limit")
             continue
-        result = _scan_with_analyzer(rel_path, content, analyzer)
-        topology.record_analyzed(analyzer.language_id)
+        result = _analyze_candidate(
+            rel_path=rel_path,
+            content=content,
+            language=file_lang,
+            analyzer=analyzer,
+            rulepack=active_pack,
+        )
+        if file_lang != "dockerfile":
+            topology.record_analyzed(file_lang)
         total_bytes += len(content)
         files.append(result)
         manifest_rows.append((rel_path, result.sha256))
 
-    built_topology = topology.build(registry)
+    built_topology = topology.build(active_registry, secret_rule_ids)
     artifact_sha256 = _fingerprint({
         "files": manifest_rows,
         "skipped": [(s.relative_path, s.reason) for s in skipped.entries],
         "skipped_total": skipped.total,
-        "non_python": non_analyzed,
+        "non_python": out_of_scope,
         "topology": built_topology.model_dump(mode="json"),
     })
     return _finalize_project_report(
@@ -571,7 +657,8 @@ def scan_local_directory(
         files=files,
         skipped=skipped,
         topology=built_topology,
-        non_python_ignored=non_analyzed,
+        rulepack=active_pack,
+        non_python_ignored=out_of_scope,
         total_bytes=total_bytes,
     )
 
@@ -622,9 +709,13 @@ def scan_zip_bytes(
     label: str,
     archive_bytes: bytes,
     *,
-    registry: AnalyzerRegistry = DEFAULT_ANALYZERS,
+    registry: AnalyzerRegistry | None = None,
+    rulepack: RulepackManifest | None = None,
 ) -> ProjectScanReport:
     """Inspect a bounded ZIP archive strictly in memory with zip-bomb and traversal defenses."""
+    active_registry, active_pack, _ = _resolve_runtime(registry, rulepack)
+    secret_rule_ids = [rule.id for rule in active_pack.enabled_rules(kind="regex_secret")]
+    docker_rules_active = bool(active_pack.enabled_rules(kind="dockerfile_rule"))
     safe_label = normalize_archive_label(label)
     if len(archive_bytes) > MAX_ZIP_BYTES:
         raise ProjectScanError("archive_too_large", 413)
@@ -643,11 +734,13 @@ def scan_zip_bytes(
             raise ProjectScanError("archive_too_many_entries", 422)
         total_declared = 0
         seen_paths: set[str] = set()
-        candidates: list[tuple[str, zipfile.ZipInfo, LanguageAnalyzer]] = []
+        candidates: list[
+            tuple[str, zipfile.ZipInfo, LanguageId | Literal["dockerfile"], LanguageAnalyzer | None]
+        ] = []
         manifest_candidates: list[tuple[str, zipfile.ZipInfo]] = []
         skipped = _SkippedCollector()
         topology = _TopologyCollector()
-        non_analyzed = 0
+        out_of_scope = 0
 
         for info in infos:
             if info.flag_bits & 0x1:
@@ -685,14 +778,22 @@ def scan_zip_bytes(
             lang = detect_language(rel_path)
             if lang is not None:
                 topology.record_language(lang)
-            analyzer = None if lang is None else registry.for_language(lang)
-            if analyzer is None:
-                non_analyzed += 1
+            analyzer = None if lang is None else active_registry.for_language(lang)
+            is_docker = _is_dockerfile_path(rel_path) and (
+                docker_rules_active or bool(secret_rule_ids)
+            )
+            eligible_lang: LanguageId | Literal["dockerfile"] | None = (
+                "dockerfile"
+                if is_docker
+                else lang if (analyzer is not None or (lang is not None and secret_rule_ids)) else None
+            )
+            if eligible_lang is None:
+                out_of_scope += 1
                 continue
             if info.file_size > MAX_SOURCE_BYTES:
                 skipped.add(rel_path, "file_too_large")
                 continue
-            candidates.append((rel_path, info, analyzer))
+            candidates.append((rel_path, info, eligible_lang, analyzer))
 
         for rel_path, info in sorted(manifest_candidates, key=lambda item: item[0])[:MAX_MANIFESTS]:
             manifest_bytes = (
@@ -705,7 +806,7 @@ def scan_zip_bytes(
         total_bytes = 0
         deadline = time.monotonic() + MAX_PROJECT_SCAN_SECONDS
 
-        for rel_path, info, analyzer in candidates:
+        for rel_path, info, file_lang, analyzer in candidates:
             if len(files) >= MAX_PROJECT_FILES:
                 skipped.add(rel_path, "file_limit_exceeded")
                 continue
@@ -716,8 +817,17 @@ def scan_zip_bytes(
             if total_bytes + len(raw) > MAX_PROJECT_BYTES:
                 skipped.add(rel_path, "project_size_limit")
                 continue
-            files.append(_scan_with_analyzer(rel_path, raw, analyzer))
-            topology.record_analyzed(analyzer.language_id)
+            files.append(
+                _analyze_candidate(
+                    rel_path=rel_path,
+                    content=raw,
+                    language=file_lang,
+                    analyzer=analyzer,
+                    rulepack=active_pack,
+                )
+            )
+            if file_lang != "dockerfile":
+                topology.record_analyzed(file_lang)
             total_bytes += len(raw)
 
     return _finalize_project_report(
@@ -726,13 +836,19 @@ def scan_zip_bytes(
         artifact_sha256=artifact_sha256,
         files=files,
         skipped=skipped,
-        topology=topology.build(registry),
-        non_python_ignored=non_analyzed,
+        topology=topology.build(active_registry, secret_rule_ids),
+        rulepack=active_pack,
+        non_python_ignored=out_of_scope,
         total_bytes=total_bytes,
     )
 
 
-def scan_local_zip(root: Path, relative_path: str) -> ProjectScanReport:
+def scan_local_zip(
+    root: Path,
+    relative_path: str,
+    *,
+    rulepack: RulepackManifest | None = None,
+) -> ProjectScanReport:
     """Read a bounded local .zip safely and inspect it strictly in memory."""
     try:
         label, content = _load_local_data(
@@ -744,4 +860,4 @@ def scan_local_zip(root: Path, relative_path: str) -> ProjectScanReport:
             else 404 if error.code == "source_not_found" else 422
         )
         raise ProjectScanError(error.code, status) from error
-    return scan_zip_bytes(PurePosixPath(label).name, content)
+    return scan_zip_bytes(PurePosixPath(label).name, content, rulepack=rulepack)

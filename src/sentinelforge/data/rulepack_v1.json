@@ -1,0 +1,861 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "sentinelforge-core",
+  "pack_version": "1.1.0",
+  "created_at": "2027-01-02T05:15:00Z",
+  "source": "sentinelforge-builtin",
+  "description": "Paquete declarativo poliglota: reglas AST en los 10 lenguajes objetivo (Python AST + Tree-sitter), secretos redactados y reglas Dockerfile.",
+  "rules": [
+    {
+      "id": "SF-PY-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "python_ast",
+      "languages": [
+        "python"
+      ],
+      "check": "py_subprocess_shell_true",
+      "pattern": null,
+      "title": "Subprocess con shell=True literal",
+      "message": "Uso explicito de shell=True; requiere revision del origen del comando.",
+      "remediation": "Pasa una lista de argumentos con shell=False y valida entradas externas antes de invocar el proceso.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PY-001B",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "python_ast",
+      "languages": [
+        "python"
+      ],
+      "check": "py_os_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de shell mediante os.system u os.popen",
+      "message": "Llamada a os.system/os.popen invoca el interprete de comandos del sistema; revisa el origen del argumento.",
+      "remediation": "Sustituye os.system/os.popen por subprocess.run con lista de argumentos y shell=False.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PY-002",
+      "family": "F2_DYNAMIC_EXEC",
+      "cwe": "CWE-95",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "python_ast",
+      "languages": [
+        "python"
+      ],
+      "check": "py_dynamic_exec",
+      "pattern": null,
+      "title": "Evaluacion o ejecucion dinamica de codigo (eval/exec/__import__)",
+      "message": "Uso de eval/exec/__import__ permite ejecutar codigo dinamico; verifica si recibe datos no confiables.",
+      "remediation": "Evita eval/exec; usa ast.literal_eval para datos literales o tablas de despacho explicitas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PY-003",
+      "family": "F3_UNSAFE_DESERIALIZATION",
+      "cwe": "CWE-502",
+      "owasp": "A08:2021",
+      "severity": "high",
+      "kind": "python_ast",
+      "languages": [
+        "python"
+      ],
+      "check": "py_unsafe_deserialization",
+      "pattern": null,
+      "title": "Deserializacion insegura (pickle/marshal/shelve/yaml.load)",
+      "message": "Deserializacion potencialmente arbitraria; si los bytes provienen de una fuente no confiable puede ejecutar codigo.",
+      "remediation": "Usa JSON o yaml.safe_load/SafeLoader y evita pickle/marshal sobre entradas externas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PY-004",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "python_ast",
+      "languages": [
+        "python"
+      ],
+      "check": "py_sql_string_format",
+      "pattern": null,
+      "title": "Consulta SQL construida por concatenacion o formato",
+      "message": "Llamada .execute/.executemany/.raw con cadena interpolada o concatenada; revisa riesgo de inyeccion SQL.",
+      "remediation": "Usa consultas parametrizadas (placeholders ? o %s pasados como segundo argumento de execute).",
+      "enabled": true
+    },
+    {
+      "id": "SF-PY-005",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "python_ast",
+      "languages": [
+        "python"
+      ],
+      "check": "py_weak_crypto_tls",
+      "pattern": null,
+      "title": "Hash criptografico debil o verificacion TLS desactivada",
+      "message": "Uso de MD5/SHA-1 sin usedforsecurity=False o verificacion TLS deshabilitada (verify=False / contexto sin verificar).",
+      "remediation": "Usa SHA-256/SHA-3 (o usedforsecurity=False si no es seguridad) y manten habilitada la verificacion de certificados TLS.",
+      "enabled": true
+    },
+    {
+      "id": "SF-SEC-001",
+      "family": "SEC_SECRETS",
+      "cwe": "CWE-798",
+      "owasp": "A02:2021",
+      "severity": "critical",
+      "kind": "regex_secret",
+      "languages": [
+        "all"
+      ],
+      "check": "regex_match",
+      "pattern": "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b",
+      "title": "Posible clave de acceso AWS embebida",
+      "message": "Patron compatible con AWS Access Key ID detectado (valor redactado; no se almacena).",
+      "remediation": "Revoca/rota la credencial inmediatamente y carga secretos desde variables de entorno o un gestor de secretos.",
+      "enabled": true
+    },
+    {
+      "id": "SF-SEC-002",
+      "family": "SEC_SECRETS",
+      "cwe": "CWE-798",
+      "owasp": "A02:2021",
+      "severity": "critical",
+      "kind": "regex_secret",
+      "languages": [
+        "all"
+      ],
+      "check": "regex_match",
+      "pattern": "\\b(?:ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,82})\\b",
+      "title": "Posible token de acceso de GitHub embebido",
+      "message": "Patron compatible con token personal/OAuth de GitHub detectado (valor redactado; no se almacena).",
+      "remediation": "Revoca el token en GitHub y reemplaza su uso por secretos de CI o autenticacion de corta duracion.",
+      "enabled": true
+    },
+    {
+      "id": "SF-SEC-003",
+      "family": "SEC_SECRETS",
+      "cwe": "CWE-798",
+      "owasp": "A02:2021",
+      "severity": "high",
+      "kind": "regex_secret",
+      "languages": [
+        "all"
+      ],
+      "check": "regex_match",
+      "pattern": "\\bAIza[0-9A-Za-z_-]{35}\\b",
+      "title": "Posible clave API de Google/Gemini embebida",
+      "message": "Patron compatible con clave API de Google/Gemini detectado (valor redactado; no se almacena).",
+      "remediation": "Rota la clave en Google Cloud/AI Studio y restringe su alcance; usa .env local ignorado por Git.",
+      "enabled": true
+    },
+    {
+      "id": "SF-SEC-004",
+      "family": "SEC_SECRETS",
+      "cwe": "CWE-798",
+      "owasp": "A02:2021",
+      "severity": "critical",
+      "kind": "regex_secret",
+      "languages": [
+        "all"
+      ],
+      "check": "regex_match",
+      "pattern": "\\bsk_live_[0-9a-zA-Z]{24,64}\\b",
+      "title": "Posible clave secreta de produccion Stripe embebida",
+      "message": "Patron compatible con clave secreta activa de Stripe detectado (valor redactado; no se almacena).",
+      "remediation": "Rota la clave en Stripe inmediatamente y muevela a un gestor de secretos de servidor.",
+      "enabled": true
+    },
+    {
+      "id": "SF-SEC-005",
+      "family": "SEC_SECRETS",
+      "cwe": "CWE-321",
+      "owasp": "A02:2021",
+      "severity": "critical",
+      "kind": "regex_secret",
+      "languages": [
+        "all"
+      ],
+      "check": "regex_match",
+      "pattern": "-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+      "title": "Cabecera de clave privada criptografica en codigo",
+      "message": "Se detecto una cabecera PEM/OpenSSH de clave privada embebida (contenido redactado; no se almacena).",
+      "remediation": "Elimina la clave del repositorio, revoca el certificado/par asociado y provisiona claves fuera del codigo.",
+      "enabled": true
+    },
+    {
+      "id": "SF-SEC-006",
+      "family": "SEC_SECRETS",
+      "cwe": "CWE-798",
+      "owasp": "A02:2021",
+      "severity": "high",
+      "kind": "regex_secret",
+      "languages": [
+        "all"
+      ],
+      "check": "regex_match",
+      "pattern": "\\b(?:postgresql|postgres|mysql|mongodb\\+srv|mongodb|redis|amqp)://[A-Za-z0-9._-]{1,64}:[^\\s'\\\"@/]{8,128}@[A-Za-z0-9._-]{1,128}",
+      "title": "Credencial embebida en URI de conexion",
+      "message": "Se detecto una URI de base de datos o cola con contrasena literal embebida (valor redactado; no se almacena).",
+      "remediation": "Inyecta la URI de conexion desde configuracion segura en tiempo de ejecucion y rota la contrasena expuesta.",
+      "enabled": true
+    },
+    {
+      "id": "SF-DOCKER-001",
+      "family": "INFRA_DOCKERFILE",
+      "cwe": "CWE-829",
+      "owasp": "A05:2021",
+      "severity": "warning",
+      "kind": "dockerfile_rule",
+      "languages": [
+        "dockerfile"
+      ],
+      "check": "docker_unpinned_from",
+      "pattern": null,
+      "title": "Imagen base Dockerfile sin etiqueta fija o con :latest",
+      "message": "Instruccion FROM sin version fijada (usa :latest o sin tag/digest); las compilaciones pueden cambiar inesperadamente.",
+      "remediation": "Fija una version especifica o digest SHA-256 en FROM (por ejemplo python:3.12-slim@sha256:...).",
+      "enabled": true
+    },
+    {
+      "id": "SF-DOCKER-002",
+      "family": "INFRA_DOCKERFILE",
+      "cwe": "CWE-250",
+      "owasp": "A05:2021",
+      "severity": "high",
+      "kind": "dockerfile_rule",
+      "languages": [
+        "dockerfile"
+      ],
+      "check": "docker_root_user",
+      "pattern": null,
+      "title": "Contenedor Dockerfile ejecutado como root",
+      "message": "Dockerfile usa USER root/0 o no define un USER no privilegiado en la etapa final.",
+      "remediation": "Crea un usuario sin privilegios y agrega una instruccion USER no-root antes de ENTRYPOINT/CMD.",
+      "enabled": true
+    },
+    {
+      "id": "SF-DOCKER-003",
+      "family": "INFRA_DOCKERFILE",
+      "cwe": "CWE-494",
+      "owasp": "A08:2021",
+      "severity": "high",
+      "kind": "dockerfile_rule",
+      "languages": [
+        "dockerfile"
+      ],
+      "check": "docker_pipe_to_shell",
+      "pattern": null,
+      "title": "Descarga remota entubada a shell en Dockerfile",
+      "message": "Instruccion RUN ejecuta curl/wget directamente hacia un interprete de shell sin verificar integridad.",
+      "remediation": "Descarga el artefacto, verifica su hash SHA-256 o firma antes de instalar, o usa paquetes del gestor oficial.",
+      "enabled": true
+    },
+    {
+      "id": "SF-DOCKER-004",
+      "family": "INFRA_DOCKERFILE",
+      "cwe": "CWE-798",
+      "owasp": "A02:2021",
+      "severity": "high",
+      "kind": "dockerfile_rule",
+      "languages": [
+        "dockerfile"
+      ],
+      "check": "docker_secret_env_arg",
+      "pattern": null,
+      "title": "Posible secreto literal en ENV/ARG de Dockerfile",
+      "message": "Instruccion ENV o ARG asigna un valor literal a una variable sensible (valor redactado; queda en capas de la imagen).",
+      "remediation": "Usa BuildKit --mount=type=secret en compilacion o inyecta variables sensibles solo en tiempo de ejecucion.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JS-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "javascript"
+      ],
+      "check": "js_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de comandos de shell en JavaScript (child_process)",
+      "message": "Uso de exec/execSync o spawn con shell:true en child_process; revisa el origen del comando.",
+      "remediation": "Usa execFile/spawn con argumentos en arreglo y shell:false.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JS-002",
+      "family": "F2_DYNAMIC_EXEC",
+      "cwe": "CWE-95",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "javascript"
+      ],
+      "check": "js_dynamic_exec",
+      "pattern": null,
+      "title": "Ejecucion dinamica de codigo en JavaScript (eval/new Function)",
+      "message": "Llamada a eval, new Function o setTimeout/setInterval con cadena de texto.",
+      "remediation": "Elimina eval/new Function y pasa funciones explicitas en lugar de cadenas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JS-003",
+      "family": "F6_XSS_AND_MEMORY",
+      "cwe": "CWE-79",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "javascript"
+      ],
+      "check": "js_dom_xss_sink",
+      "pattern": null,
+      "title": "Inyeccion HTML potencial (DOM XSS) en JavaScript",
+      "message": "Asignacion a innerHTML/outerHTML, document.write, insertAdjacentHTML o dangerouslySetInnerHTML.",
+      "remediation": "Usa textContent, createElement o sanitizacion estricta antes de renderizar HTML.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JS-004",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "javascript"
+      ],
+      "check": "js_sql_concat",
+      "pattern": null,
+      "title": "Consulta SQL interpolada o concatenada en JavaScript",
+      "message": "Llamada .query/.execute con template string o concatenacion SQL.",
+      "remediation": "Usa consultas parametrizadas ($1, ?) pasando los valores por separado.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JS-005",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "javascript"
+      ],
+      "check": "js_weak_crypto_tls",
+      "pattern": null,
+      "title": "Hash debil o TLS sin verificar en JavaScript",
+      "message": "Uso de createHash(md5/sha1) o rejectUnauthorized: false en configuracion TLS.",
+      "remediation": "Usa SHA-256/SHA-3 y manten rejectUnauthorized habilitado.",
+      "enabled": true
+    },
+    {
+      "id": "SF-TS-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "typescript"
+      ],
+      "check": "js_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de comandos de shell en TypeScript (child_process)",
+      "message": "Uso de exec/execSync o spawn con shell:true en child_process; revisa el origen del comando.",
+      "remediation": "Usa execFile/spawn con arreglo de argumentos y shell:false.",
+      "enabled": true
+    },
+    {
+      "id": "SF-TS-002",
+      "family": "F2_DYNAMIC_EXEC",
+      "cwe": "CWE-95",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "typescript"
+      ],
+      "check": "js_dynamic_exec",
+      "pattern": null,
+      "title": "Ejecucion dinamica de codigo en TypeScript (eval/new Function)",
+      "message": "Llamada a eval, new Function o temporizador con cadena ejecutable.",
+      "remediation": "Sustituye eval/new Function por logica tipada o parsers dedicados.",
+      "enabled": true
+    },
+    {
+      "id": "SF-TS-003",
+      "family": "F6_XSS_AND_MEMORY",
+      "cwe": "CWE-79",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "typescript"
+      ],
+      "check": "js_dom_xss_sink",
+      "pattern": null,
+      "title": "Inyeccion HTML potencial (DOM XSS) en TypeScript/TSX",
+      "message": "Uso de innerHTML/outerHTML, document.write, insertAdjacentHTML o dangerouslySetInnerHTML.",
+      "remediation": "Usa textContent o componentes seguros sin inyeccion cruda de HTML.",
+      "enabled": true
+    },
+    {
+      "id": "SF-TS-004",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "typescript"
+      ],
+      "check": "js_sql_concat",
+      "pattern": null,
+      "title": "Consulta SQL interpolada o concatenada en TypeScript",
+      "message": "Llamada .query/.execute con template string o concatenacion SQL.",
+      "remediation": "Usa consultas preparadas con parametros vinculados.",
+      "enabled": true
+    },
+    {
+      "id": "SF-TS-005",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "typescript"
+      ],
+      "check": "js_weak_crypto_tls",
+      "pattern": null,
+      "title": "Hash debil o TLS sin verificar en TypeScript",
+      "message": "Uso de createHash(md5/sha1) o rejectUnauthorized: false en configuracion TLS.",
+      "remediation": "Usa SHA-256/SHA-3 y validacion estricta de certificados TLS.",
+      "enabled": true
+    },
+    {
+      "id": "SF-GO-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "go"
+      ],
+      "check": "go_command_exec",
+      "pattern": null,
+      "title": "Invocacion de interprete de comandos en Go (os/exec)",
+      "message": "exec.Command/CommandContext invoca un shell (sh/bash/cmd/powershell); revisa sus argumentos.",
+      "remediation": "Invoca el binario directamente sin pasar por sh -c y valida argumentos.",
+      "enabled": true
+    },
+    {
+      "id": "SF-GO-002",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "go"
+      ],
+      "check": "go_sql_concat",
+      "pattern": null,
+      "title": "Consulta SQL dinamica por concatenacion o fmt.Sprintf en Go",
+      "message": "Llamada SQL (.Query/.Exec) recibe una cadena formada con + o fmt.Sprintf.",
+      "remediation": "Usa placeholders ($1, ?) como argumentos separados de db.Query/db.Exec.",
+      "enabled": true
+    },
+    {
+      "id": "SF-GO-003",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "go"
+      ],
+      "check": "go_weak_crypto_tls",
+      "pattern": null,
+      "title": "Hash MD5/SHA-1 o InsecureSkipVerify: true en Go",
+      "message": "Uso de crypto/md5, crypto/sha1 o tls.Config con InsecureSkipVerify: true.",
+      "remediation": "Usa crypto/sha256 y valida siempre la cadena de certificados TLS.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JAVA-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "java"
+      ],
+      "check": "java_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de comandos del sistema en Java (Runtime/ProcessBuilder)",
+      "message": "Uso de Runtime.exec o ProcessBuilder invocando un shell del sistema.",
+      "remediation": "Usa ProcessBuilder con argumentos separados sin invocar sh/cmd y valida entradas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JAVA-002",
+      "family": "F3_UNSAFE_DESERIALIZATION",
+      "cwe": "CWE-502",
+      "owasp": "A08:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "java"
+      ],
+      "check": "java_unsafe_deserialization",
+      "pattern": null,
+      "title": "Deserializacion Java insegura (ObjectInputStream/XMLDecoder)",
+      "message": "Llamada a readObject o XMLDecoder puede instanciar gadgets arbitrarios.",
+      "remediation": "Usa JSON/Protobuf o filtros estrictos ObjectInputFilter con listas blancas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-JAVA-003",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "java"
+      ],
+      "check": "java_sql_concat",
+      "pattern": null,
+      "title": "Consulta JDBC construida por concatenacion en Java",
+      "message": "Llamada executeQuery/executeUpdate/execute recibe SQL concatenado dinamicamente.",
+      "remediation": "Usa PreparedStatement con parametros vinculables (setString/setInt).",
+      "enabled": true
+    },
+    {
+      "id": "SF-JAVA-004",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "java"
+      ],
+      "check": "java_weak_crypto",
+      "pattern": null,
+      "title": "Algoritmo de hash debil en Java (MessageDigest MD5/SHA-1)",
+      "message": "MessageDigest.getInstance usa MD5 o SHA-1, vulnerables a colisiones.",
+      "remediation": "Usa SHA-256 o SHA-3 (y Argon2/PBKDF2/bcrypt para contrasenas).",
+      "enabled": true
+    },
+    {
+      "id": "SF-CS-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "csharp"
+      ],
+      "check": "cs_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de shell en C#/.NET (Process.Start / UseShellExecute)",
+      "message": "Process.Start invoca un interprete de comandos o habilita UseShellExecute=true.",
+      "remediation": "Usa UseShellExecute=false y ArgumentList sin invocar cmd.exe/powershell.",
+      "enabled": true
+    },
+    {
+      "id": "SF-CS-002",
+      "family": "F3_UNSAFE_DESERIALIZATION",
+      "cwe": "CWE-502",
+      "owasp": "A08:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "csharp"
+      ],
+      "check": "cs_unsafe_deserialization",
+      "pattern": null,
+      "title": "Deserializador inseguro en C#/.NET (BinaryFormatter/TypeNameHandling)",
+      "message": "Uso de BinaryFormatter/SoapFormatter o TypeNameHandling polimorfico inseguro.",
+      "remediation": "Migra a System.Text.Json con contratos tipados cerrados.",
+      "enabled": true
+    },
+    {
+      "id": "SF-CS-003",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "csharp"
+      ],
+      "check": "cs_sql_concat",
+      "pattern": null,
+      "title": "Consulta SqlCommand interpolada o concatenada en C#/.NET",
+      "message": "SqlCommand o CommandText construido con interpolacion $ o concatenacion +.",
+      "remediation": "Usa parametros SqlParameter (@id) en lugar de concatenar texto.",
+      "enabled": true
+    },
+    {
+      "id": "SF-CS-004",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "csharp"
+      ],
+      "check": "cs_weak_crypto",
+      "pattern": null,
+      "title": "Hash criptografico debil en C#/.NET (MD5/SHA1)",
+      "message": "Uso de MD5.Create/SHA1.Create o proveedores criptograficos heredados.",
+      "remediation": "Usa SHA256.Create() o SHA512.Create().",
+      "enabled": true
+    },
+    {
+      "id": "SF-PHP-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "php"
+      ],
+      "check": "php_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de comandos del sistema en PHP",
+      "message": "Llamada a system/shell_exec/exec/passthru/popen/proc_open.",
+      "remediation": "Evita funciones de shell o valida estrictamente y aplica escapeshellarg.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PHP-002",
+      "family": "F2_DYNAMIC_EXEC",
+      "cwe": "CWE-95",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "php"
+      ],
+      "check": "php_dynamic_exec",
+      "pattern": null,
+      "title": "Ejecucion dinamica de codigo en PHP (eval/create_function)",
+      "message": "Uso de eval o create_function ejecuta codigo PHP en tiempo de ejecucion.",
+      "remediation": "Elimina eval y reemplaza por mapeo explicito de funciones permitidas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PHP-003",
+      "family": "F3_UNSAFE_DESERIALIZATION",
+      "cwe": "CWE-502",
+      "owasp": "A08:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "php"
+      ],
+      "check": "php_unsafe_deserialization",
+      "pattern": null,
+      "title": "Deserializacion insegura en PHP (unserialize)",
+      "message": "unserialize sin allowed_classes => false permite ataques PHP Object Injection.",
+      "remediation": "Usa json_decode o pasa ['allowed_classes' => false] a unserialize.",
+      "enabled": true
+    },
+    {
+      "id": "SF-PHP-004",
+      "family": "F4_SQL_INJECTION",
+      "cwe": "CWE-89",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "php"
+      ],
+      "check": "php_sql_concat",
+      "pattern": null,
+      "title": "Consulta SQL concatenada o interpolada en PHP",
+      "message": "PDO query/exec o mysqli_query con variables interpoladas o concatenadas.",
+      "remediation": "Usa sentencias preparadas ($pdo->prepare + execute con parametros).",
+      "enabled": true
+    },
+    {
+      "id": "SF-PHP-005",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "php"
+      ],
+      "check": "php_weak_crypto",
+      "pattern": null,
+      "title": "Hash criptografico debil en PHP (md5/sha1)",
+      "message": "Uso directo de md5() o sha1() para integridad o credenciales.",
+      "remediation": "Usa hash('sha256', ...) o password_hash() para contrasenas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-RB-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "ruby"
+      ],
+      "check": "rb_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de comandos de shell en Ruby",
+      "message": "system/exec con argumento unico dinamico o backticks interpolados invocan /bin/sh.",
+      "remediation": "Pasa multiples argumentos separados a system(bin, arg1, arg2) sin interpolar.",
+      "enabled": true
+    },
+    {
+      "id": "SF-RB-002",
+      "family": "F2_DYNAMIC_EXEC",
+      "cwe": "CWE-95",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "ruby"
+      ],
+      "check": "rb_dynamic_exec",
+      "pattern": null,
+      "title": "Evaluacion dinamica de codigo en Ruby (eval/instance_eval)",
+      "message": "Llamada a eval/instance_eval/class_eval/module_eval.",
+      "remediation": "Reemplaza eval por metodos explicitos o dispatch controlado.",
+      "enabled": true
+    },
+    {
+      "id": "SF-RB-003",
+      "family": "F3_UNSAFE_DESERIALIZATION",
+      "cwe": "CWE-502",
+      "owasp": "A08:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "ruby"
+      ],
+      "check": "rb_unsafe_deserialization",
+      "pattern": null,
+      "title": "Deserializacion insegura en Ruby (Marshal.load / YAML.load)",
+      "message": "Marshal.load o YAML.load pueden instanciar objetos arbitrarios.",
+      "remediation": "Usa JSON.parse o YAML.safe_load con clases permitidas explicitas.",
+      "enabled": true
+    },
+    {
+      "id": "SF-RB-004",
+      "family": "F5_WEAK_CRYPTO_TLS",
+      "cwe": "CWE-327",
+      "owasp": "A02:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "ruby"
+      ],
+      "check": "rb_weak_crypto",
+      "pattern": null,
+      "title": "Hash criptografico debil en Ruby (Digest::MD5 / SHA1)",
+      "message": "Uso de Digest::MD5 o Digest::SHA1.",
+      "remediation": "Migra a Digest::SHA256 o OpenSSL::Digest::SHA256.",
+      "enabled": true
+    },
+    {
+      "id": "SF-RS-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "rust"
+      ],
+      "check": "rs_command_exec",
+      "pattern": null,
+      "title": "Invocacion de interprete de comandos en Rust (Command::new)",
+      "message": "Command::new invoca un shell (sh/bash/cmd/powershell).",
+      "remediation": "Ejecuta el binario destino directamente con .arg(...) sin pasar por un shell.",
+      "enabled": true
+    },
+    {
+      "id": "SF-RS-002",
+      "family": "F6_XSS_AND_MEMORY",
+      "cwe": "CWE-119",
+      "owasp": "A06:2021",
+      "severity": "warning",
+      "kind": "treesitter_ast",
+      "languages": [
+        "rust"
+      ],
+      "check": "rs_unsafe_block",
+      "pattern": null,
+      "title": "Bloque unsafe o mem::transmute en Rust",
+      "message": "Codigo dentro de unsafe/transmute desactiva garantias de seguridad de memoria del compilador.",
+      "remediation": "Minimiza el bloque unsafe, documenta invariantes SAFETY y prefiere APIs seguras.",
+      "enabled": true
+    },
+    {
+      "id": "SF-CPP-001",
+      "family": "F1_COMMAND_INJECTION",
+      "cwe": "CWE-78",
+      "owasp": "A03:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "cpp"
+      ],
+      "check": "cpp_command_exec",
+      "pattern": null,
+      "title": "Ejecucion de shell en C/C++ (system/popen)",
+      "message": "Llamada a system/popen invoca el interprete de comandos del sistema operativo.",
+      "remediation": "Usa execve/posix_spawn con vector argv explicito y valida argumentos.",
+      "enabled": true
+    },
+    {
+      "id": "SF-CPP-002",
+      "family": "F6_XSS_AND_MEMORY",
+      "cwe": "CWE-120",
+      "owasp": "A06:2021",
+      "severity": "high",
+      "kind": "treesitter_ast",
+      "languages": [
+        "cpp"
+      ],
+      "check": "cpp_unsafe_memory",
+      "pattern": null,
+      "title": "Funcion de buffer sin limite de tamano en C/C++ (gets/strcpy/strcat/sprintf)",
+      "message": "Uso de API clasica vulnerable a desbordamiento de buffer (buffer overflow).",
+      "remediation": "Reemplaza por fgets, snprintf, strlcpy/strncpy con limites o std::string en C++.",
+      "enabled": true
+    }
+  ],
+  "pack_sha256": "b4101231797ceade98b3d1d3f368bc9bfba4ce3cca7c040cf782555516149cb3"
+}

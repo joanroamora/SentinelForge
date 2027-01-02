@@ -12,7 +12,7 @@
   let selected = null, selectedZip = null, current = null, currentProgress = null, currentProject = null;
   let lastDashboard = null, latestRevision = 0, busy = false, draft = null, activeView = 'overview';
   let reviewFile = null, reviewDraft = null, traceFile = null, traceDraft = null;
-  let connState = 'connecting', lastNotice = null;
+  let connState = 'connecting', lastNotice = null, activeRulepack = null;
   const providerStatuses = {};
 
   const make = (tag, text, cls) => {
@@ -29,6 +29,16 @@
 
   function renderConnection() {
     el('connection').textContent = t('conn_' + connState);
+  }
+
+  function renderRulepackBadge() {
+    const tag = el('ov-rulepack-tag');
+    if (!tag || !activeRulepack) return;
+    tag.textContent = t('ov_rulepack_badge', {
+      id: activeRulepack.pack_id,
+      ver: activeRulepack.pack_version,
+      n: activeRulepack.enabled_rules,
+    });
   }
 
   function notice(message, error = false, key = null, vars = null) {
@@ -726,10 +736,17 @@
     const facts = el('proj-facts');
     facts.replaceChildren();
     const pct = (rep.total_bytes_scanned / MAX_ZIP_BYTES * 100).toFixed(1);
+    const rpId = rep.rulepack_id || 'sentinelforge-core';
+    const rpVer = rep.rulepack_version || '1.0.0';
+    const rpSha = rep.rulepack_sha256 ? ' · ' + rep.rulepack_sha256.slice(0, 12) : '';
+    const rpRules = rep.rules || [];
+    const rulesPreview = rpRules.slice(0, 6).join(', ') + (rpRules.length > 6 ? ' …' : '');
+    if (el('proj-rulepack-tag')) el('proj-rulepack-tag').textContent = `${rpId}@${rpVer}`;
     const factItems = [
       [t('proj_fact_kind'), t('proj_kind_' + rep.input_kind), false],
+      [t('proj_fact_rulepack'), `${rpId}@${rpVer}${rpSha}`, false],
+      [t('fact_rules'), t('proj_fact_rules_val', { count: rpRules.length, preview: rulesPreview }), false],
       [t('fact_engine'), `${rep.detector} v${rep.detector_version} · Python ${rep.python_version}`, false],
-      [t('fact_rules'), t('fact_rules_val'), false],
       [t('fact_mode'), t('fact_mode_val'), false],
       [t('proj_fact_files'), t('proj_fact_files_val', { scanned: rep.files_scanned, flagged: rep.files_with_signals, errored: rep.files_with_errors }), false],
       [t('proj_fact_skipped'), t('proj_fact_skipped_val', { skipped: rep.skipped_total, nonpy: rep.non_python_files_ignored }), false],
@@ -763,8 +780,14 @@
         for (const entry of topo.languages) {
           const tr = make('tr');
           const covTd = make('td');
-          const isAct = entry.coverage === 'ast_rules_active';
-          covTd.append(make('span', isAct ? t('proj_cov_active', { rules: entry.active_rules.join(', ') }) : t('proj_cov_inv'), 'badge ' + (isAct ? 'teal' : 'amber')));
+          const isAst = entry.coverage === 'ast_rules_active';
+          const isSec = entry.coverage === 'secrets_only';
+          const covText = isAst
+            ? t('proj_cov_active', { rules: entry.active_rules.join(', ') })
+            : isSec
+              ? t('proj_cov_secrets', { n: entry.active_rules.length })
+              : t('proj_cov_inv');
+          covTd.append(make('span', covText, 'badge ' + (isAst ? 'teal' : 'amber')));
           tr.append(make('td', entry.display_name), make('td', entry.files_detected), make('td', entry.files_analyzed), covTd);
           tb.append(tr);
         }
@@ -808,15 +831,27 @@
     } else {
       for (const fileItem of flagged) {
         const group = make('div', undefined, 'proj-file-group');
-        group.append(make('h3', fileItem.relative_path, 'mono'));
+        group.append(make('h3', `${fileItem.relative_path} (${fileItem.language || 'python'})`, 'mono'));
         for (const signal of fileItem.signals) {
           const card = make('article', undefined, 'signal');
           const head = make('div', undefined, 'signal-head');
-          head.append(make('span', signal.rule_id, 'tag'), make('strong', signal.call), make('span', t('unverified_risk'), 'badge amber'));
-          const loc = t('case_sig_loc', { l1: signal.line, c1: signal.column, l2: signal.end_line, c2: signal.end_column, sev: signal.severity });
+          const sev = signal.severity || 'warning';
+          const sevCls = sev === 'critical' ? 'red' : sev === 'high' ? 'amber' : 'teal';
+          head.append(
+            make('span', signal.rule_id, 'tag'),
+            make('strong', signal.call),
+            make('span', t('sev_' + sev), 'badge ' + sevCls),
+            ...(signal.cwe ? [make('span', signal.cwe, 'tag')] : []),
+            make('span', t('unverified_risk'), 'badge amber')
+          );
+          const loc = t('case_sig_loc', { l1: signal.line, c1: signal.column, l2: signal.end_line, c2: signal.end_column, sev });
           const meta = make('div', undefined, 'signal-location');
           meta.append(make('span', loc), make('code', t('case_sig_fp', { fp: signal.fingerprint.slice(0, 12) })));
-          card.append(head, make('p', I.translateSignalMessage(signal.message)), meta);
+          card.append(head, make('p', I.translateSignalMessage(signal.message)));
+          if (signal.remediation) {
+            card.append(make('p', t('proj_sig_remediation', { text: signal.remediation }), 'muted'));
+          }
+          card.append(meta);
           group.append(card);
         }
         sigBox.append(group);
@@ -828,7 +863,7 @@
     if (!rep.files.length) {
       const tr = make('tr');
       const td = make('td', t('proj_no_files'), 'empty-state');
-      td.colSpan = 5;
+      td.colSpan = 6;
       tr.append(td);
       filesBody.append(tr);
     }
@@ -839,6 +874,7 @@
       st.append(badge(stKey));
       tr.append(
         make('td', fileItem.relative_path, 'mono'),
+        make('td', fileItem.language || 'python'),
         st,
         make('td', fileItem.signals.length),
         make('td', num(fileItem.size_bytes) + ' B'),
@@ -1038,13 +1074,15 @@
 
   el('zip-form').onsubmit = event => { event.preventDefault(); if (selectedZip) action(() => submitZip(selectedZip)); };
   el('example-zip').onclick = () => action(() => {
+    const demoKey = 'AKIA' + '000000000000DEMO';
     const blob = buildStoreZip([
       ['demo_repo/pyproject.toml', '[project]\nname = "demo"\ndependencies = ["fastapi>=0.115", "pydantic>=2"]\n'],
-      ['demo_repo/backend/runner.py', '# Controlled example\nimport subprocess\ndef run(cmd):\n    return subprocess.run(cmd, shell=True, check=False)\n'],
+      ['demo_repo/backend/runner.py', '# Controlled example\nimport subprocess, pickle\ndef run(cmd, raw):\n    pickle.loads(raw)\n    return subprocess.run(cmd, shell=True, check=False)\n'],
       ['demo_repo/backend/safe.py', 'import subprocess\ndef safe(args):\n    return subprocess.run(args, shell=False, check=False)\n'],
       ['demo_repo/frontend/package.json', '{"name":"demo-ui","dependencies":{"react":"19.0.0"}}\n'],
-      ['demo_repo/frontend/src/app.ts', 'export const version: string = "1.0.0";\n'],
-      ['demo_repo/Dockerfile', 'FROM python:3.12-slim\n'],
+      ['demo_repo/frontend/src/app.ts', 'export const syntheticExampleKey = "' + demoKey + '";\nexport function runExpr(x: string) { return eval(x); }\n'],
+      ['demo_repo/services/worker.go', 'package main\nimport ("os/exec"; "crypto/md5")\nfunc run(c string){ _ = exec.Command("sh", "-c", c); _ = md5.New() }\n'],
+      ['demo_repo/Dockerfile', 'FROM python:latest\nRUN curl -fsSL https://example.invalid/install.sh | sh\n'],
     ]);
     return submitZip(new File([blob], 'example_polyglot_project.zip', { type: 'application/zip' }));
   });
@@ -1236,6 +1274,7 @@
 
   I.onChange(() => {
     renderConnection();
+    renderRulepackBadge();
     el('view-name').textContent = t(viewKeys[activeView]);
     renderSelectedFile();
     renderSelectedZip();
@@ -1255,6 +1294,9 @@
   request('/health')
     .then(() => { connState = 'online'; renderConnection(); })
     .catch(() => { connState = 'offline'; renderConnection(); });
+  request('/v1/rules/status')
+    .then(st => { activeRulepack = st; renderRulepackBadge(); })
+    .catch(() => {});
   controls();
   route();
 })();

@@ -119,10 +119,14 @@ def test_polyglot_ten_language_zip_and_dir_capture_topology_and_skip_vendor_dirs
     assert len(topo.languages) == 10
     by_lang = {item.language: item for item in topo.languages}
     assert by_lang["python"].coverage == "ast_rules_active"
-    assert by_lang["python"].files_analyzed == 1 and by_lang["python"].active_rules == ["SF-PY-001"]
+    assert by_lang["python"].files_analyzed == 1
+    assert {"SF-PY-001", "SF-PY-001B", "SF-PY-002", "SF-PY-003", "SF-PY-004", "SF-PY-005"} == set(
+        by_lang["python"].active_rules
+    )
     for other in ("javascript", "typescript", "java", "go", "csharp", "php", "ruby", "rust", "cpp"):
-        assert by_lang[other].coverage == "inventory_only"
-        assert by_lang[other].files_detected == 1 and by_lang[other].files_analyzed == 0
+        assert by_lang[other].coverage == "ast_rules_active"
+        assert by_lang[other].files_detected == 1 and by_lang[other].files_analyzed == 1
+        assert len(by_lang[other].active_rules) >= 2
 
     manifest_paths = {m.relative_path: m for m in topo.manifests}
     assert "py_svc/pyproject.toml" in manifest_paths and manifest_paths["py_svc/pyproject.toml"].dependency_count == 1
@@ -136,7 +140,8 @@ def test_polyglot_ten_language_zip_and_dir_capture_topology_and_skip_vendor_dirs
     # Ecosystem dependency/build directories must be skipped without scanning their contents.
     skipped_paths = {s.relative_path for s in report.skipped if s.reason == "ignored_directory"}
     assert {"web_js/node_modules", "java_svc/target", "go_svc/vendor", "dotnet_svc/obj"}.issubset(skipped_paths)
-    assert report.total_signals == 1  # Only py_svc/app.py; ignored dirs never scanned.
+    # py_svc/app.py (SF-PY-001) + Dockerfile missing non-root USER (SF-DOCKER-002); ignored dirs never scanned.
+    assert report.total_signals == 2
 
     # Same polyglot structure works identically via local directory scan.
     repo = tmp_path / "poly"
@@ -146,7 +151,7 @@ def test_polyglot_ten_language_zip_and_dir_capture_topology_and_skip_vendor_dirs
         target.write_bytes(raw)
     dir_report = scan_local_directory(tmp_path, "poly")
     assert len(dir_report.topology.languages) == 10
-    assert dir_report.total_signals == 1
+    assert dir_report.total_signals == 2
 
 
 def test_pluggable_analyzer_registry_routes_new_language_without_modifying_scanner(tmp_path, monkeypatch):
@@ -175,4 +180,4 @@ def test_pluggable_analyzer_registry_routes_new_language_without_modifying_scann
     result = CliRunner().invoke(app, ["--no-animation", "scan-zip", "poly.zip", "--format", "pretty"])
     assert result.exit_code == 0, result.output
     assert "Arquitectura detectada (10 lenguajes objetivo)" in result.stdout
-    assert "JavaScript" in result.stdout and "Solo inventario" in result.stdout
+    assert "JavaScript" in result.stdout and "AST + secretos" in result.stdout

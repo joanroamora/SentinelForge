@@ -78,6 +78,8 @@ Un flujo vertical demostrable: un proyecto Python de prueba es recibido por CLI 
 - [ADR 0028 · Agente investigador y verificador en expedientes reales](docs/adr/0028-agente-en-expedientes-reales.md)
 - [ADR 0029 · Escaneo de proyecto (directorio local y ZIP seguro)](docs/adr/0029-escaneo-proyecto-directorio-y-zip.md)
 - [ADR 0030 · Arquitectura base multilenguaje (10 lenguajes y manifiestos)](docs/adr/0030-arquitectura-multilenguaje-y-manifiestos.md)
+- [ADR 0031 · Rulepacks declarativos actualizables, 5 familias AST Python, secretos redactados y Dockerfile](docs/adr/0031-rulepacks-actualizables-y-reglas-transversales.md)
+- [ADR 0032 · Motor AST multilenguaje aislado con Tree-sitter (10 lenguajes)](docs/adr/0032-motor-ast-multilenguaje-treesitter.md)
 - [ADR 0021: referencias externas locales](docs/adr/0021-referencias-externas-locales.md)
 - [ADR 0020: validación local y evidencia](docs/adr/0020-validacion-local-y-evidencia.md)
 - [ADR 0019: imports constantes de módulo](docs/adr/0019-imports-constantes-de-modulo.md)
@@ -201,6 +203,21 @@ Encuentra texto literal en la línea 2, columna 16. Esto contradice la premisa.
 El riesgo sigue sin verificar. Para repetir la prueba con una propuesta guardada,
 consulta el [ADR 0026](docs/adr/0026-verificador-de-premisas.md). El verificador
 funciona sin clave y se limita a los cuatro ejemplos sintéticos.
+
+## Escanear proyectos completos y gestionar rulepacks declarativos
+
+Para inspeccionar un directorio local o un archivo `.zip` en memoria (sin extraer a disco ni ejecutar código) aplicando el *rulepack* declarativo activo (`sentinelforge-core@1.1.0`: **50 reglas** con AST real en los **10 lenguajes objetivo** vía Python AST + Tree-sitter aislado, secretos redactados y reglas `Dockerfile`):
+
+```powershell
+.\.venv\Scripts\python.exe -m sentinelforge.cli scan-dir . --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli scan-zip proyecto.zip --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli rules-status --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli rules-verify mi_rulepack.json --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli rules-install mi_rulepack.json --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli rules-rollback --format pretty
+```
+
+Los *rulepacks* son datos JSON declarativos verificados por SHA-256 y filtros anti-ReDoS; nunca ejecutan código externo. Consulta [ADR 0029](docs/adr/0029-escaneo-proyecto-directorio-y-zip.md), [ADR 0030](docs/adr/0030-arquitectura-multilenguaje-y-manifiestos.md), [ADR 0031](docs/adr/0031-rulepacks-actualizables-y-reglas-transversales.md) y [ADR 0032](docs/adr/0032-motor-ast-multilenguaje-treesitter.md).
 
 ## Validar la base local antes de integrar cambios
 
