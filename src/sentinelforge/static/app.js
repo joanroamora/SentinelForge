@@ -739,13 +739,18 @@
     const rpId = rep.rulepack_id || 'sentinelforge-core';
     const rpVer = rep.rulepack_version || '1.0.0';
     const rpSha = rep.rulepack_sha256 ? ' · ' + rep.rulepack_sha256.slice(0, 12) : '';
+    const apId = rep.advisory_pack_id || 'sentinelforge-osv-core';
+    const apVer = rep.advisory_pack_version || '1.0.0';
+    const apSha = rep.advisory_pack_sha256 ? ' · ' + rep.advisory_pack_sha256.slice(0, 12) : '';
     const rpRules = rep.rules || [];
     const rulesPreview = rpRules.slice(0, 6).join(', ') + (rpRules.length > 6 ? ' …' : '');
     if (el('proj-rulepack-tag')) el('proj-rulepack-tag').textContent = `${rpId}@${rpVer}`;
     const factItems = [
       [t('proj_fact_kind'), t('proj_kind_' + rep.input_kind), false],
       [t('proj_fact_rulepack'), `${rpId}@${rpVer}${rpSha}`, false],
+      [t('proj_fact_advisories'), `${apId}@${apVer}${apSha}`, false],
       [t('fact_rules'), t('proj_fact_rules_val', { count: rpRules.length, preview: rulesPreview }), false],
+      [t('proj_fact_sca'), t('proj_fact_sca_val', { eval: rep.dependencies_evaluated || 0, unver: rep.dependencies_unversioned || 0, hits: rep.total_dependency_findings || 0 }), false],
       [t('fact_engine'), `${rep.detector} v${rep.detector_version} · Python ${rep.python_version}`, false],
       [t('fact_mode'), t('fact_mode_val'), false],
       [t('proj_fact_files'), t('proj_fact_files_val', { scanned: rep.files_scanned, flagged: rep.files_with_signals, errored: rep.files_with_errors }), false],
@@ -855,6 +860,48 @@
           group.append(card);
         }
         sigBox.append(group);
+      }
+    }
+
+    const scaBox = el('proj-sca-list');
+    const depFindings = rep.dependency_findings || [];
+    el('proj-sca-count').textContent = String(depFindings.length);
+    scaBox.replaceChildren();
+    if (!depFindings.length) {
+      empty(
+        scaBox,
+        t('proj_sca_none_t'),
+        t('proj_sca_none_d', { eval: rep.dependencies_evaluated || 0, unver: rep.dependencies_unversioned || 0 })
+      );
+    } else {
+      for (const finding of depFindings) {
+        const card = make('article', undefined, 'signal');
+        const head = make('div', undefined, 'signal-head');
+        const sev = finding.severity || 'warning';
+        const sevCls = sev === 'critical' ? 'red' : sev === 'high' ? 'amber' : 'teal';
+        head.append(
+          make('span', finding.cve_id || finding.advisory_id, 'tag'),
+          make('strong', `${finding.ecosystem} · ${finding.package}@${finding.evaluated_version}`),
+          make('span', t('sev_' + sev), 'badge ' + sevCls),
+          make('span', t('proj_sca_basis_' + finding.match_basis), 'badge amber'),
+          make('span', t('unverified_risk'), 'badge amber')
+        );
+        card.append(head, make('p', finding.summary));
+        if (finding.remediation) {
+          card.append(make('p', t('proj_sig_remediation', { text: finding.remediation }), 'muted'));
+        }
+        const meta = make('div', undefined, 'signal-location');
+        const metaText = t('proj_sca_meta', {
+          manifest: finding.manifest_path,
+          declared: finding.declared_spec,
+          ver: finding.evaluated_version,
+        });
+        meta.append(make('span', metaText));
+        if (finding.fixed_version) {
+          meta.append(make('code', t('proj_sca_fixed', { ver: finding.fixed_version })));
+        }
+        card.append(meta);
+        scaBox.append(card);
       }
     }
 
@@ -1077,9 +1124,10 @@
     const demoKey = 'AKIA' + '000000000000DEMO';
     const blob = buildStoreZip([
       ['demo_repo/pyproject.toml', '[project]\nname = "demo"\ndependencies = ["fastapi>=0.115", "pydantic>=2"]\n'],
+      ['demo_repo/requirements.txt', 'requests==2.19.0\n'],
       ['demo_repo/backend/runner.py', '# Controlled example\nimport subprocess, pickle\ndef run(cmd, raw):\n    pickle.loads(raw)\n    return subprocess.run(cmd, shell=True, check=False)\n'],
       ['demo_repo/backend/safe.py', 'import subprocess\ndef safe(args):\n    return subprocess.run(args, shell=False, check=False)\n'],
-      ['demo_repo/frontend/package.json', '{"name":"demo-ui","dependencies":{"react":"19.0.0"}}\n'],
+      ['demo_repo/frontend/package.json', '{"name":"demo-ui","dependencies":{"react":"19.0.0","lodash":"4.17.15"}}\n'],
       ['demo_repo/frontend/src/app.ts', 'export const syntheticExampleKey = "' + demoKey + '";\nexport function runExpr(x: string) { return eval(x); }\n'],
       ['demo_repo/services/worker.go', 'package main\nimport ("os/exec"; "crypto/md5")\nfunc run(c string){ _ = exec.Command("sh", "-c", c); _ = md5.New() }\n'],
       ['demo_repo/Dockerfile', 'FROM python:latest\nRUN curl -fsSL https://example.invalid/install.sh | sh\n'],

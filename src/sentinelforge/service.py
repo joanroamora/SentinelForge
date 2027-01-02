@@ -3,6 +3,12 @@
 from pathlib import Path
 from uuid import UUID
 
+from .advisory_pack import (
+    AdvisoryActionReceipt,
+    AdvisoryPackManager,
+    AdvisoryPackStatus,
+    AdvisoryVerifyReceipt,
+)
 from .argument_lineage import (
     ArgumentInvestigationReceipt,
     LineageError,
@@ -36,6 +42,7 @@ from .local_source import load_local_source
 from .monitor import MonitorAnswerReceipt, MonitorAnswerRequest, MonitorQuestion
 from .project_scan import (
     ProjectScanCase,
+    collect_directory_dependency_specs,
     scan_local_directory,
     scan_local_zip,
     scan_zip_bytes,
@@ -68,9 +75,53 @@ class AnalysisService:
         database_path: str | Path | None = None,
         *,
         rulepack_dir: str | Path | None = None,
+        advisory_dir: str | Path | None = None,
     ) -> None:
         self._repository = SQLiteReportRepository(database_path)
         self._rulepacks = RulepackManager(rulepack_dir)
+        self._advisories = AdvisoryPackManager(advisory_dir)
+
+    def get_advisory_status(self) -> AdvisoryPackStatus:
+        """Inspect the active offline OSV/CVE advisory pack and rollback availability."""
+        return self._advisories.status()
+
+    def verify_advisory_file(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> AdvisoryVerifyReceipt:
+        """Verify schema, SHA-256 integrity, and optional HMAC signature of a local advisory JSON."""
+        return self._advisories.verify_file(Path.cwd() if root is None else root, relative_path)
+
+    def install_advisory_file(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> AdvisoryActionReceipt:
+        """Verify, stage, and atomically activate a local declarative OSV advisory JSON pack."""
+        return self._advisories.install_file(Path.cwd() if root is None else root, relative_path)
+
+    def rollback_advisories(self) -> AdvisoryActionReceipt:
+        """Atomically revert to the previous advisory pack version or built-in snapshot."""
+        return self._advisories.rollback()
+
+    def sync_project_advisories(
+        self,
+        relative_path: str = ".",
+        *,
+        allow_external: bool = False,
+        root: Path | None = None,
+        post_json=None,
+        get_json=None,
+    ) -> AdvisoryActionReceipt:
+        """Query OSV.dev only for declared (ecosystem, package, version) tuples when explicitly allowed."""
+        specs = collect_directory_dependency_specs(
+            Path.cwd() if root is None else root, relative_path
+        )
+        queries = [
+            (spec.ecosystem, spec.name, spec.version)
+            for spec in specs
+            if spec.version is not None and spec.version_kind != "unpinned"
+        ]
+        return self._advisories.sync_from_osv(
+            queries, allow_external=allow_external, post_json=post_json, get_json=get_json
+        )
 
     def get_rulepack_status(self) -> RulepackStatus:
         """Inspect the active declarative rulepack and rollback availability (offline)."""
@@ -121,23 +172,34 @@ class AnalysisService:
         self, relative_path: str = ".", *, root: Path | None = None
     ) -> ProjectScanCase:
         active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
         report = scan_local_directory(
-            Path.cwd() if root is None else root, relative_path, rulepack=active_pack
+            Path.cwd() if root is None else root,
+            relative_path,
+            rulepack=active_pack,
+            advisory_pack=active_advisories,
         )
         return self._repository.save_project_scan(report)
 
     def create_zip_scan(self, label: str, archive_bytes: bytes) -> ProjectScanCase:
         active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
         return self._repository.save_project_scan(
-            scan_zip_bytes(label, archive_bytes, rulepack=active_pack)
+            scan_zip_bytes(
+                label, archive_bytes, rulepack=active_pack, advisory_pack=active_advisories
+            )
         )
 
     def create_local_zip_scan(
         self, relative_path: str, *, root: Path | None = None
     ) -> ProjectScanCase:
         active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
         report = scan_local_zip(
-            Path.cwd() if root is None else root, relative_path, rulepack=active_pack
+            Path.cwd() if root is None else root,
+            relative_path,
+            rulepack=active_pack,
+            advisory_pack=active_advisories,
         )
         return self._repository.save_project_scan(report)
 

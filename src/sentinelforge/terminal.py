@@ -263,22 +263,76 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
             rows.add_row("Rollback disponible", safe_text(status_block["rollback_target"]))
         term.print(Panel(rows, title=title, border_style="cyan", padding=(1, 2)))
     elif isinstance(data, dict) and data.get("report_type") in {
+        "advisory_pack_status",
+        "advisory_pack_verify",
+        "advisory_pack_install",
+        "advisory_pack_rollback",
+        "advisory_pack_sync",
+    }:
+        status_block = data.get("status", data)
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        if data["report_type"] == "advisory_pack_verify":
+            rows.add_row("Archivo verificado", safe_text(data["source_label"]))
+            sig_note = (
+                " + firma HMAC verificada" if data.get("signature_verified") else ""
+            )
+            rows.add_row("Integridad", Text(f"VALIDO (esquema + SHA-256{sig_note})", style="bold cyan"))
+            title = "Verificación de paquete OSV/CVE · sin activar cambios"
+        elif data["report_type"] in {"advisory_pack_install", "advisory_pack_rollback", "advisory_pack_sync"}:
+            rows.add_row("Acción", data["action"])
+            if data.get("previous_version"):
+                rows.add_row("Versión anterior", safe_text(data["previous_version"]))
+            if data["report_type"] == "advisory_pack_sync":
+                rows.add_row(
+                    "Consulta OSV.dev",
+                    f"{data.get('queried_packages', 0)} paquete(s) consultado(s) · "
+                    f"{data.get('added_advisories', 0)} aviso(s) nuevo(s)",
+                )
+            title = {
+                "advisory_pack_install": "Instalación de paquete de avisos OSV/CVE",
+                "advisory_pack_rollback": "Rollback de paquete de avisos OSV/CVE",
+                "advisory_pack_sync": "Sincronización OSV.dev (con consentimiento explícito)",
+            }[data["report_type"]]
+        else:
+            rows.add_row("Origen activo", status_block["active_source"])
+            title = "Paquete de avisos SCA / OSV activo · offline-first"
+        rows.add_row("Paquete", f"{status_block['pack_id']}@{status_block['pack_version']}")
+        rows.add_row("SHA-256", status_block["pack_sha256"])
+        rows.add_row("Avisos CVE/OSV", str(status_block["total_advisories"]))
+        sig_alg = status_block.get("signature_alg", "none")
+        sig_txt = (
+            f"{sig_alg} ({'verificada' if status_block.get('signature_verified') else 'sin clave local'})"
+            if sig_alg != "none"
+            else "ninguna (solo SHA-256)"
+        )
+        rows.add_row("Autenticidad", sig_txt)
+        ecos = status_block.get("advisories_by_ecosystem") or {}
+        if ecos:
+            rows.add_row("Ecosistemas", ", ".join(f"{k} ({v})" for k, v in ecos.items()))
+        if status_block.get("can_rollback") and status_block.get("rollback_target"):
+            rows.add_row("Rollback disponible", safe_text(status_block["rollback_target"]))
+        term.print(Panel(rows, title=title, border_style="cyan", padding=(1, 2)))
+    elif isinstance(data, dict) and data.get("report_type") in {
         "local_project_case", "local_project_scan",
     }:
         report = data.get("report", data)
         state = data["status"]
         style = "red" if state == "ERROR" else "yellow" if state == "PARTIAL" else "cyan"
         kind_label = "Archivo ZIP (en memoria)" if report["input_kind"] == "zip" else "Directorio local"
+        dep_count = report.get("total_dependency_findings", 0)
         if state == "ERROR":
             state_detail = "ERROR (ningún archivo elegible pudo completarse sin fallo técnico)"
         elif state == "PARTIAL":
             state_detail = (
-                f"PARTIAL ({report['total_signals']} señal(es), "
+                f"PARTIAL ({report['total_signals']} señal(es) código, "
+                f"{dep_count} aviso(s) SCA, "
                 f"{report['files_with_errors']} error(es), "
                 f"{report['skipped_total']} omitido(s))"
             )
         else:
-            state_detail = "COMPLETED (sin coincidencias en el rulepack activo; no garantiza seguridad)"
+            state_detail = "COMPLETED (sin coincidencias en rulepack ni SCA offline; no garantiza seguridad)"
         info = Table.grid(padding=(0, 3))
         info.add_column(style="dim")
         info.add_column(overflow="fold")
@@ -294,11 +348,22 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         if rp_sha:
             rp_label += f" · sha256:{rp_sha}"
         info.add_row("Rulepack", rp_label)
+        ap_sha = (report.get("advisory_pack_sha256") or "")[:12]
+        ap_label = f"{report.get('advisory_pack_id', 'sentinelforge-osv-core')}@{report.get('advisory_pack_version', '1.0.0')}"
+        if ap_sha:
+            ap_label += f" · sha256:{ap_sha}"
+        info.add_row("Avisos SCA/OSV", ap_label)
         rules_list = report.get("rules") or []
         info.add_row(
             "Reglas evaluadas",
             f"{len(rules_list)} regla(s): " + ", ".join(rules_list[:12])
             + (" ..." if len(rules_list) > 12 else ""),
+        )
+        info.add_row(
+            "Dependencias SCA",
+            f"{report.get('dependencies_evaluated', 0)} evaluadas · "
+            f"{report.get('dependencies_unversioned', 0)} sin versión · "
+            f"{dep_count} aviso(s) CVE/OSV",
         )
         info.add_row("Modo", "Solo lectura · sin extracción a disco · sin ejecución · sin LLM")
         info.add_row(
@@ -409,7 +474,7 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
                 Panel(Group(*lines[:-1]), title="Hallazgos por archivo · riesgo sin verificar",
                       border_style="yellow")
             )
-        elif state != "ERROR":
+        elif state != "ERROR" and not (report.get("dependency_findings") or []):
             term.print(
                 Panel(
                     Group(
@@ -417,14 +482,50 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
                             f"Se revisaron {report['files_scanned']} archivo(s) elegible(s) "
                             f"con el rulepack {rp_label}."
                         ),
-                        Text("No se encontraron coincidencias en las reglas activas.", style="bold cyan"),
+                        Text("No se encontraron coincidencias en las reglas activas ni en SCA offline.", style="bold cyan"),
                         Text(
-                            "Esto NO revisa CVEs de dependencias ni flujo entre archivos, ni garantiza seguridad.",
+                            "Esto NO revisa flujo entre archivos ni garantiza ausencia de vulnerabilidades.",
                             style="dim",
                         ),
                     ),
-                    title="Sin coincidencias en el rulepack activo",
+                    title="Sin coincidencias en rulepack ni SCA",
                     border_style="cyan",
+                )
+            )
+        dep_findings = report.get("dependency_findings") or []
+        if dep_findings:
+            dep_lines = []
+            for finding in dep_findings:
+                sev = str(finding.get("severity", "warning")).upper()
+                id_label = (
+                    f"{finding['cve_id']} / {finding['advisory_id']}"
+                    if finding.get("cve_id")
+                    else finding["advisory_id"]
+                )
+                fix_part = f" -> fix {finding['fixed_version']}" if finding.get("fixed_version") else ""
+                basis = (
+                    "versión exacta"
+                    if finding.get("match_basis") == "exact_version_match"
+                    else "límite inferior de rango"
+                )
+                dstyle = "red" if sev == "CRITICAL" else "yellow"
+                dep_lines.append(
+                    Text(
+                        f"- [{id_label} · {sev}] {finding['ecosystem']} "
+                        f"{safe_text(finding['package'])}@{safe_text(finding['evaluated_version'])}"
+                        f"{fix_part} ({safe_text(finding['manifest_path'])} · {basis})",
+                        style=dstyle,
+                    )
+                )
+                dep_lines.append(Text("  " + safe_text(finding["summary"]), style="dim"))
+                dep_lines.append(
+                    Text("  Mitigación: " + safe_text(finding["remediation"]), style="dim")
+                )
+            term.print(
+                Panel(
+                    Group(*dep_lines),
+                    title="Dependencias vulnerables (SCA / OSV · alcanzabilidad sin verificar)",
+                    border_style="yellow",
                 )
             )
         errored = [item for item in report["files"] if item["status"] == "ERROR"]

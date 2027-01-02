@@ -1,20 +1,18 @@
 # Backlog técnico y de producto — SentinelForge AI
 
-Estado base: rama `main` tras PR #10 (`48dc15c`).  
-En el **PR consolidado (`feature/project-dir-zip-scan`)** quedan completados:
+Estado base: rama `main` tras PR #11 (`b33c1f4`).  
+Completado hasta aquí:
 - **Paso 1:** Escaneo seguro de directorios y archivos `.zip` en memoria + arquitectura base de 10 lenguajes, manifiestos y jerarquía ([ADR 0029](adr/0029-escaneo-proyecto-directorio-y-zip.md), [ADR 0030](adr/0030-arquitectura-multilenguaje-y-manifiestos.md)).
-- **Paso 2A completo:** Gestor de *rulepacks* declarativos actualizables con SHA-256, anti-ReDoS y *rollback* atómico + **50 reglas** con AST real en los **10 lenguajes objetivo** (Python AST + Tree-sitter aislado), secretos redactados transversales y reglas `Dockerfile` ([ADR 0031](adr/0031-rulepacks-actualizables-y-reglas-transversales.md), [ADR 0032](adr/0032-motor-ast-multilenguaje-treesitter.md)).
+- **Paso 2A:** Gestor de *rulepacks* declarativos actualizables con SHA-256, anti-ReDoS y *rollback* atómico + **50 reglas** con AST real en los **10 lenguajes objetivo** (Python AST + Tree-sitter aislado), secretos redactados transversales y reglas `Dockerfile` ([ADR 0031](adr/0031-rulepacks-actualizables-y-reglas-transversales.md), [ADR 0032](adr/0032-motor-ast-multilenguaje-treesitter.md)).
+- **Paso 2B (en `feature/sca-advisory-engine`):** Motor **SCA offline-first** de dependencias (CVE/OSV) sobre manifiestos y *lockfiles* en 8 ecosistemas, paquete declarativo de avisos actualizable con SHA-256 + firma HMAC-SHA256 opcional + *rollback* atómico, y sincronización explícita `advisories-sync --allow-external` ([ADR 0033](adr/0033-sca-dependencias-y-paquetes-osv-actualizables.md)).
 
 Este documento registra las fases siguientes acordadas para evolucionar el motor hacia un piloto comercial auditable, respetando el método iterativo de `AGENTS.md` (una fase a la vez, con pruebas, documentación y ADR).
 
 ---
 
-## Paso 2B — SCA de dependencias (CVE/OSV) y feeds firmados de *rulepacks*
+## Paso 2C (mejoras opcionales de verificación y distribución)
 
-**Objetivo:** cruzar las dependencias ya extraídas en `ProjectTopology.manifests` con bases de vulnerabilidades conocidas y habilitar actualizaciones remotas firmadas bajo consentimiento explícito.
-
-- **SCA de dependencias:** cruzar manifiestos/lockfiles con **OSV** (paquete offline actualizable) o **pip-audit** / Trivy en contenedor para detectar CVEs reales *(requiere autorización para herramientas/red externa)*.
-- **Feeds remotos firmados:** verificación criptográfica Ed25519 para *rulepacks* descargados con `--allow-external`, manteniendo modo offline por defecto.
+- **Firmas asimétricas Ed25519** para distribución pública de *rulepacks* y paquetes OSV (complementando el soporte HMAC-SHA256 actual).
 - **Corroboración y trazado multi-familia:** extender el verificador independiente y el corpus sintético etiquetado más allá de `SF-PY-001`.
 
 **Criterio de salida:** fixture vulnerable conocida + fixture segura + normalización con huellas estables + pruebas de entradas manipuladas/no confiables + ADR.
