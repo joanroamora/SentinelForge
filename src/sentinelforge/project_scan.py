@@ -24,6 +24,7 @@ from typing import Literal, Self
 
 from pydantic import AwareDatetime, Field, model_validator
 
+from .advisory_pack import AdvisoryPackManifest, load_active_advisory_pack
 from .contracts import Contract
 from .detectors import (
     ProjectSignal,
@@ -58,6 +59,14 @@ from .local_source import (
     _signature,
 )
 from .rulepack import RulepackManifest, load_active_rulepack
+from .sca import (
+    MAX_MANIFEST_PARSE_BYTES,
+    MAX_PROJECT_SCA_FINDINGS,
+    DependencyAdvisoryFinding,
+    DependencySpec,
+    evaluate_dependencies,
+    extract_dependency_specs,
+)
 
 MAX_ZIP_BYTES = 2 * 1024 * 1024
 MAX_PROJECT_BYTES = 2 * 1024 * 1024
@@ -103,7 +112,8 @@ PROJECT_LIMITATIONS = (
     "Evalúa reglas AST locales en los 10 lenguajes objetivo (Python AST + Tree-sitter aislado) y secretos redactados transversales.",
     "Dockerfile evalúa reglas estáticas de imagen base, usuario root, descarga a shell y secretos literales en ENV/ARG.",
     "Los secretos detectados se redactan estrictamente: nunca se guarda ni se muestra el valor del secreto en informes o SQLite.",
-    "No realiza flujo de datos entre archivos ni consulta bases CVE externas para las dependencias listadas.",
+    "SCA cruza versiones declaradas en manifiestos/lockfiles contra el paquete local offline de avisos OSV/CVE; no prueba alcanzabilidad en ejecución ni detecta dependencias transitivas ausentes en lockfiles.",
+    "No realiza flujo de datos entre archivos ni consulta bases CVE remotas durante el escaneo (sincronización OSV requiere comando explícito con --allow-external).",
     "Omite directorios ocultos (como .git, .venv, .env) y dependencias/compilados (node_modules, target, vendor, bin, obj).",
     "No extrae archivos ZIP a disco, no sigue enlaces simbólicos y nunca importa ni ejecuta código del proyecto.",
     "Cero señales significa sin coincidencias en las reglas activas del rulepack sobre los archivos revisados, no que el proyecto sea seguro.",
@@ -135,7 +145,7 @@ class ProjectSkippedEntry(Contract):
 
 
 class ProjectScanReport(Contract):
-    schema_version: Literal["1.0", "1.1"] = "1.1"
+    schema_version: Literal["1.0", "1.1", "1.2"] = "1.2"
     report_type: Literal["local_project_scan"] = "local_project_scan"
     is_demo: Literal[False] = False
     input_kind: Literal["directory", "zip"]
@@ -148,16 +158,25 @@ class ProjectScanReport(Contract):
     rulepack_id: str = "sentinelforge-core"
     rulepack_version: str = "1.0.0"
     rulepack_sha256: str = Field(default="", pattern=r"^(?:|[0-9a-f]{64})$")
+    advisory_pack_id: str = "sentinelforge-osv-core"
+    advisory_pack_version: str = "1.0.0"
+    advisory_pack_sha256: str = Field(default="", pattern=r"^(?:|[0-9a-f]{64})$")
     rules: list[str] = Field(default_factory=list)
     status: Literal["COMPLETED", "PARTIAL", "ERROR"]
     files_scanned: int = Field(ge=0, strict=True)
     files_with_signals: int = Field(ge=0, strict=True)
     files_with_errors: int = Field(ge=0, strict=True)
     total_signals: int = Field(ge=0, strict=True)
+    dependencies_evaluated: int = Field(default=0, ge=0, strict=True)
+    dependencies_unversioned: int = Field(default=0, ge=0, strict=True)
+    total_dependency_findings: int = Field(default=0, ge=0, strict=True)
     total_bytes_scanned: int = Field(ge=0, strict=True)
     non_python_files_ignored: int = Field(ge=0, strict=True)
     skipped_total: int = Field(ge=0, strict=True)
     files: list[ProjectFileResult] = Field(default_factory=list, max_length=MAX_PROJECT_FILES)
+    dependency_findings: list[DependencyAdvisoryFinding] = Field(
+        default_factory=list, max_length=MAX_PROJECT_SCA_FINDINGS
+    )
     skipped: list[ProjectSkippedEntry] = Field(default_factory=list, max_length=MAX_SKIPPED_LIST)
     topology: ProjectTopology = Field(default_factory=ProjectTopology)
     limitations: list[str] = Field(default_factory=lambda: list(PROJECT_LIMITATIONS))
@@ -169,6 +188,7 @@ class ProjectScanReport(Contract):
             or self.files_with_signals != sum(1 for item in self.files if item.signals)
             or self.files_with_errors != sum(1 for item in self.files if item.status == "ERROR")
             or self.total_signals != sum(len(item.signals) for item in self.files)
+            or self.total_dependency_findings != len(self.dependency_findings)
             or self.skipped_total < len(self.skipped)
         ):
             raise ValueError("project_scan_counts_mismatch")
@@ -176,7 +196,7 @@ class ProjectScanReport(Contract):
 
 
 class ProjectScanCase(Contract):
-    schema_version: Literal["1.0", "1.1"] = "1.1"
+    schema_version: Literal["1.0", "1.1", "1.2"] = "1.2"
     report_type: Literal["local_project_case"] = "local_project_case"
     is_demo: Literal[False] = False
     id: str = Field(pattern=r"^proj-[0-9a-f]{64}$")
@@ -341,6 +361,7 @@ class _TopologyCollector:
         self.detected: Counter[LanguageId] = Counter()
         self.analyzed: Counter[LanguageId] = Counter()
         self.manifests: list[PackageManifestInfo] = []
+        self.dependency_specs: list[DependencySpec] = []
         self.top_level_dirs: set[str] = set()
         self.package_roots: set[str] = set()
         self.max_depth = 0
@@ -363,7 +384,12 @@ class _TopologyCollector:
         ecosystem, kind = hit
         parent = str(PurePosixPath(rel_path).parent)
         self.package_roots.add("." if parent in {"", "."} else parent)
+        specs = extract_dependency_specs(rel_path, content) if content else []
+        if specs and len(self.dependency_specs) < 500:
+            self.dependency_specs.extend(specs[: 500 - len(self.dependency_specs)])
         deps = extract_manifest_dependencies(rel_path, content) if content else []
+        if not deps and specs:
+            deps = sorted({spec.name for spec in specs})
         self.manifests.append(
             PackageManifestInfo(
                 relative_path=rel_path,
@@ -415,13 +441,14 @@ class _TopologyCollector:
 def _resolve_runtime(
     registry: AnalyzerRegistry | None,
     rulepack: RulepackManifest | None,
-) -> tuple[AnalyzerRegistry, RulepackManifest, bool]:
+    advisory_pack: AdvisoryPackManifest | None,
+) -> tuple[AnalyzerRegistry, RulepackManifest, AdvisoryPackManifest]:
     active_pack = rulepack or load_active_rulepack()
-    custom_registry = registry is not None
+    active_advisories = advisory_pack or load_active_advisory_pack()
     active_registry = (
         registry if registry is not None else build_registry_for_rulepack(active_pack)
     )
-    return active_registry, active_pack, custom_registry
+    return active_registry, active_pack, active_advisories
 
 
 def _finalize_project_report(
@@ -433,15 +460,20 @@ def _finalize_project_report(
     skipped: _SkippedCollector,
     topology: ProjectTopology,
     rulepack: RulepackManifest,
+    advisory_pack: AdvisoryPackManifest,
+    dependency_specs: list[DependencySpec],
     non_python_ignored: int,
     total_bytes: int,
 ) -> ProjectScanReport:
+    dep_findings, deps_evaluated, deps_unversioned = evaluate_dependencies(
+        dependency_specs, advisory_pack
+    )
     files_with_signals = sum(1 for item in files if item.signals)
     files_with_errors = sum(1 for item in files if item.status == "ERROR")
     total_signals = sum(len(item.signals) for item in files)
     if files and files_with_errors == len(files):
         status: Literal["COMPLETED", "PARTIAL", "ERROR"] = "ERROR"
-    elif total_signals > 0 or files_with_errors > 0 or skipped.incomplete:
+    elif total_signals > 0 or dep_findings or files_with_errors > 0 or skipped.incomplete:
         status = "PARTIAL"
     else:
         status = "COMPLETED"
@@ -453,6 +485,9 @@ def _finalize_project_report(
         rulepack.pack_id,
         rulepack.pack_version,
         rulepack.pack_sha256,
+        advisory_pack.pack_id,
+        advisory_pack.pack_version,
+        advisory_pack.pack_sha256,
         input_kind,
         project_label,
         artifact_sha256,
@@ -465,16 +500,23 @@ def _finalize_project_report(
         rulepack_id=rulepack.pack_id,
         rulepack_version=rulepack.pack_version,
         rulepack_sha256=rulepack.pack_sha256,
+        advisory_pack_id=advisory_pack.pack_id,
+        advisory_pack_version=advisory_pack.pack_version,
+        advisory_pack_sha256=advisory_pack.pack_sha256,
         rules=enabled_rule_ids,
         status=status,
         files_scanned=len(files),
         files_with_signals=files_with_signals,
         files_with_errors=files_with_errors,
         total_signals=total_signals,
+        dependencies_evaluated=deps_evaluated,
+        dependencies_unversioned=deps_unversioned,
+        total_dependency_findings=len(dep_findings),
         total_bytes_scanned=total_bytes,
         non_python_files_ignored=non_python_ignored,
         skipped_total=skipped.total,
         files=files,
+        dependency_findings=dep_findings,
         skipped=skipped.entries,
         topology=topology,
     )
@@ -523,9 +565,12 @@ def scan_local_directory(
     *,
     registry: AnalyzerRegistry | None = None,
     rulepack: RulepackManifest | None = None,
+    advisory_pack: AdvisoryPackManifest | None = None,
 ) -> ProjectScanReport:
-    """Walk an authorized local directory safely, map topology, and run active rulepack checks."""
-    active_registry, active_pack, _ = _resolve_runtime(registry, rulepack)
+    """Walk an authorized local directory safely, map topology, and run active rulepack + SCA checks."""
+    active_registry, active_pack, active_advisories = _resolve_runtime(
+        registry, rulepack, advisory_pack
+    )
     secret_rule_ids = [rule.id for rule in active_pack.enabled_rules(kind="regex_secret")]
     docker_rules_active = bool(active_pack.enabled_rules(kind="dockerfile_rule"))
     label, target = _resolve_target_directory(root, relative_path)
@@ -577,9 +622,11 @@ def scan_local_directory(
             topology.record_parts(rel_parts)
             if detect_manifest(rel_path) is not None:
                 manifest_bytes = None
-                if meta.st_size <= MAX_SOURCE_BYTES:
+                if meta.st_size <= MAX_MANIFEST_PARSE_BYTES:
                     try:
-                        manifest_bytes = _read_regular_bounded(Path(entry.path), MAX_SOURCE_BYTES)
+                        manifest_bytes = _read_regular_bounded(
+                            Path(entry.path), MAX_MANIFEST_PARSE_BYTES
+                        )
                     except LocalSourceError:
                         manifest_bytes = None
                 topology.record_manifest(rel_path, manifest_bytes)
@@ -649,6 +696,7 @@ def scan_local_directory(
         "skipped_total": skipped.total,
         "non_python": out_of_scope,
         "topology": built_topology.model_dump(mode="json"),
+        "deps": [spec.model_dump(mode="json") for spec in topology.dependency_specs],
     })
     return _finalize_project_report(
         input_kind="directory",
@@ -658,6 +706,8 @@ def scan_local_directory(
         skipped=skipped,
         topology=built_topology,
         rulepack=active_pack,
+        advisory_pack=active_advisories,
+        dependency_specs=topology.dependency_specs,
         non_python_ignored=out_of_scope,
         total_bytes=total_bytes,
     )
@@ -688,13 +738,15 @@ def _validate_zip_entry_name(raw_name: str) -> tuple[tuple[str, ...], bool]:
     return parts, is_dir
 
 
-def _read_zip_member_bounded(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+def _read_zip_member_bounded(
+    archive: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_bytes: int = MAX_SOURCE_BYTES
+) -> bytes:
     try:
         with archive.open(info, mode="r") as stream:
-            raw = stream.read(MAX_SOURCE_BYTES + 1)
+            raw = stream.read(max_bytes + 1)
     except (zipfile.BadZipFile, RuntimeError, OSError, EOFError) as error:
         raise ProjectScanError("archive_invalid", 422) from error
-    if len(raw) > MAX_SOURCE_BYTES:
+    if len(raw) > max_bytes:
         raise ProjectScanError("archive_too_large", 413)
     if (
         info.compress_size > 0
@@ -711,9 +763,12 @@ def scan_zip_bytes(
     *,
     registry: AnalyzerRegistry | None = None,
     rulepack: RulepackManifest | None = None,
+    advisory_pack: AdvisoryPackManifest | None = None,
 ) -> ProjectScanReport:
     """Inspect a bounded ZIP archive strictly in memory with zip-bomb and traversal defenses."""
-    active_registry, active_pack, _ = _resolve_runtime(registry, rulepack)
+    active_registry, active_pack, active_advisories = _resolve_runtime(
+        registry, rulepack, advisory_pack
+    )
     secret_rule_ids = [rule.id for rule in active_pack.enabled_rules(kind="regex_secret")]
     docker_rules_active = bool(active_pack.enabled_rules(kind="dockerfile_rule"))
     safe_label = normalize_archive_label(label)
@@ -797,7 +852,9 @@ def scan_zip_bytes(
 
         for rel_path, info in sorted(manifest_candidates, key=lambda item: item[0])[:MAX_MANIFESTS]:
             manifest_bytes = (
-                _read_zip_member_bounded(archive, info) if info.file_size <= MAX_SOURCE_BYTES else None
+                _read_zip_member_bounded(archive, info, max_bytes=MAX_MANIFEST_PARSE_BYTES)
+                if info.file_size <= MAX_MANIFEST_PARSE_BYTES
+                else None
             )
             topology.record_manifest(rel_path, manifest_bytes)
 
@@ -838,6 +895,8 @@ def scan_zip_bytes(
         skipped=skipped,
         topology=topology.build(active_registry, secret_rule_ids),
         rulepack=active_pack,
+        advisory_pack=active_advisories,
+        dependency_specs=topology.dependency_specs,
         non_python_ignored=out_of_scope,
         total_bytes=total_bytes,
     )
@@ -848,6 +907,7 @@ def scan_local_zip(
     relative_path: str,
     *,
     rulepack: RulepackManifest | None = None,
+    advisory_pack: AdvisoryPackManifest | None = None,
 ) -> ProjectScanReport:
     """Read a bounded local .zip safely and inspect it strictly in memory."""
     try:
@@ -860,4 +920,49 @@ def scan_local_zip(
             else 404 if error.code == "source_not_found" else 422
         )
         raise ProjectScanError(error.code, status) from error
-    return scan_zip_bytes(PurePosixPath(label).name, content, rulepack=rulepack)
+    return scan_zip_bytes(
+        PurePosixPath(label).name, content, rulepack=rulepack, advisory_pack=advisory_pack
+    )
+
+
+def collect_directory_dependency_specs(
+    root: Path, relative_path: str = "."
+) -> list[DependencySpec]:
+    """Safely collect versioned dependency coordinates from manifests in an authorized directory."""
+    _, target = _resolve_target_directory(root, relative_path)
+    collector = _TopologyCollector()
+
+    def walk(current: Path, prefix: tuple[str, ...]) -> None:
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            rel_parts = (*prefix, name)
+            rel_path = "/".join(rel_parts)
+            try:
+                meta = os.lstat(entry.path)
+            except OSError:
+                continue
+            if _is_link(meta):
+                continue
+            if stat.S_ISDIR(meta.st_mode):
+                if name in IGNORED_DIRS or len(rel_parts) >= MAX_DIRECTORY_DEPTH:
+                    continue
+                if _is_valid_segment(name) and not _has_bad_chars(name):
+                    walk(Path(entry.path), rel_parts)
+                continue
+            if not stat.S_ISREG(meta.st_mode) or detect_manifest(rel_path) is None:
+                continue
+            if meta.st_size <= MAX_MANIFEST_PARSE_BYTES:
+                try:
+                    raw = _read_regular_bounded(Path(entry.path), MAX_MANIFEST_PARSE_BYTES)
+                except LocalSourceError:
+                    continue
+                collector.record_manifest(rel_path, raw)
+
+    walk(target, ())
+    return collector.dependency_specs

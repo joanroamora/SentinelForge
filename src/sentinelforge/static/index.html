@@ -262,6 +262,7 @@ sin caja negra.</h2>
           </div>
           <div class="heading-actions">
             <span id="proj-status" class="badge"></span>
+            <button id="download-project-sarif" class="button secondary" data-i18n="case_download_sarif">↓ SARIF</button>
             <button id="download-project" class="button secondary" data-i18n="case_download">↓ JSON</button>
           </div>
         </div>
@@ -289,6 +290,14 @@ sin caja negra.</h2>
             <div><h2 data-i18n="proj_signals_title">Hallazgos por archivo</h2><p data-i18n="proj_signals_sub">Agrupados por ruta relativa; todas las señales siguen sin verificar.</p></div>
           </div>
           <div id="proj-signals"></div>
+        </section>
+
+        <section id="proj-sca-card" class="card">
+          <div class="card-heading">
+            <div><h2 data-i18n="proj_sca_title">Dependencias vulnerables (SCA / OSV)</h2><p data-i18n="proj_sca_sub">Coincidencias de versión declarada contra el paquete local offline; no confirma alcanzabilidad en ejecución.</p></div>
+            <span id="proj-sca-count" class="tag">0</span>
+          </div>
+          <div id="proj-sca-list"></div>
         </section>
 
         <section class="card">
@@ -345,6 +354,7 @@ sin caja negra.</h2>
           </div>
           <div class="heading-actions">
             <span id="case-status" class="badge"></span>
+            <button id="download-case-sarif" class="button secondary" data-i18n="case_download_sarif">↓ SARIF</button>
             <button id="download-case" class="button secondary" data-i18n="case_download">↓ JSON</button>
           </div>
         </div>

@@ -3,6 +3,12 @@
 from pathlib import Path
 from uuid import UUID
 
+from .advisory_pack import (
+    AdvisoryActionReceipt,
+    AdvisoryPackManager,
+    AdvisoryPackStatus,
+    AdvisoryVerifyReceipt,
+)
 from .argument_lineage import (
     ArgumentInvestigationReceipt,
     LineageError,
@@ -11,6 +17,12 @@ from .argument_lineage import (
     require_corroboration,
 )
 from .case_agent import AGENT_PROVIDERS, mock_proposal_for_context
+from .ci_gate import (
+    CiPolicyMode,
+    CiPolicyResult,
+    CiSeverityThreshold,
+    evaluate_ci_policy,
+)
 from .contracts import Analysis, AnalysisReport, Evidence, Finding, HumanStatement, ReportRevision
 from .coordination import CoordinatorState, investigate_finding
 from .demo_fixture import (
@@ -36,6 +48,7 @@ from .local_source import load_local_source
 from .monitor import MonitorAnswerReceipt, MonitorAnswerRequest, MonitorQuestion
 from .project_scan import (
     ProjectScanCase,
+    collect_directory_dependency_specs,
     scan_local_directory,
     scan_local_zip,
     scan_zip_bytes,
@@ -46,6 +59,12 @@ from .rulepack import (
     RulepackManager,
     RulepackStatus,
     RulepackVerifyReceipt,
+)
+from .sarif import (
+    project_case_to_sarif,
+    project_report_to_sarif,
+    scan_case_to_sarif,
+    write_sarif_file,
 )
 from .scan_case import ScanAnswerReceipt, ScanCase
 from .simulation import DemoFixtureId, SimulationStartRequest, SimulationTrace
@@ -68,9 +87,53 @@ class AnalysisService:
         database_path: str | Path | None = None,
         *,
         rulepack_dir: str | Path | None = None,
+        advisory_dir: str | Path | None = None,
     ) -> None:
         self._repository = SQLiteReportRepository(database_path)
         self._rulepacks = RulepackManager(rulepack_dir)
+        self._advisories = AdvisoryPackManager(advisory_dir)
+
+    def get_advisory_status(self) -> AdvisoryPackStatus:
+        """Inspect the active offline OSV/CVE advisory pack and rollback availability."""
+        return self._advisories.status()
+
+    def verify_advisory_file(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> AdvisoryVerifyReceipt:
+        """Verify schema, SHA-256 integrity, and optional HMAC signature of a local advisory JSON."""
+        return self._advisories.verify_file(Path.cwd() if root is None else root, relative_path)
+
+    def install_advisory_file(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> AdvisoryActionReceipt:
+        """Verify, stage, and atomically activate a local declarative OSV advisory JSON pack."""
+        return self._advisories.install_file(Path.cwd() if root is None else root, relative_path)
+
+    def rollback_advisories(self) -> AdvisoryActionReceipt:
+        """Atomically revert to the previous advisory pack version or built-in snapshot."""
+        return self._advisories.rollback()
+
+    def sync_project_advisories(
+        self,
+        relative_path: str = ".",
+        *,
+        allow_external: bool = False,
+        root: Path | None = None,
+        post_json=None,
+        get_json=None,
+    ) -> AdvisoryActionReceipt:
+        """Query OSV.dev only for declared (ecosystem, package, version) tuples when explicitly allowed."""
+        specs = collect_directory_dependency_specs(
+            Path.cwd() if root is None else root, relative_path
+        )
+        queries = [
+            (spec.ecosystem, spec.name, spec.version)
+            for spec in specs
+            if spec.version is not None and spec.version_kind != "unpinned"
+        ]
+        return self._advisories.sync_from_osv(
+            queries, allow_external=allow_external, post_json=post_json, get_json=get_json
+        )
 
     def get_rulepack_status(self) -> RulepackStatus:
         """Inspect the active declarative rulepack and rollback availability (offline)."""
@@ -121,23 +184,34 @@ class AnalysisService:
         self, relative_path: str = ".", *, root: Path | None = None
     ) -> ProjectScanCase:
         active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
         report = scan_local_directory(
-            Path.cwd() if root is None else root, relative_path, rulepack=active_pack
+            Path.cwd() if root is None else root,
+            relative_path,
+            rulepack=active_pack,
+            advisory_pack=active_advisories,
         )
         return self._repository.save_project_scan(report)
 
     def create_zip_scan(self, label: str, archive_bytes: bytes) -> ProjectScanCase:
         active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
         return self._repository.save_project_scan(
-            scan_zip_bytes(label, archive_bytes, rulepack=active_pack)
+            scan_zip_bytes(
+                label, archive_bytes, rulepack=active_pack, advisory_pack=active_advisories
+            )
         )
 
     def create_local_zip_scan(
         self, relative_path: str, *, root: Path | None = None
     ) -> ProjectScanCase:
         active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
         report = scan_local_zip(
-            Path.cwd() if root is None else root, relative_path, rulepack=active_pack
+            Path.cwd() if root is None else root,
+            relative_path,
+            rulepack=active_pack,
+            advisory_pack=active_advisories,
         )
         return self._repository.save_project_scan(report)
 
@@ -148,6 +222,70 @@ class AnalysisService:
 
     def list_project_scans(self, *, limit: int = 25, offset: int = 0) -> list[ProjectScanCase]:
         return self._repository.list_project_scans(limit=limit, offset=offset)
+
+    def export_project_sarif(
+        self, analysis_id: str, revision: int | None = None
+    ) -> dict:
+        case = self.get_project_scan(analysis_id, revision)
+        if case is None:
+            raise LookupError("project_scan_not_found")
+        return project_case_to_sarif(case)
+
+    def export_local_scan_sarif(
+        self, analysis_id: str, revision: int | None = None
+    ) -> dict:
+        case = self.get_local_scan(analysis_id, revision)
+        if case is None:
+            raise LookupError("local_scan_not_found")
+        return scan_case_to_sarif(case)
+
+    def export_sarif(self, analysis_id: str, revision: int | None = None) -> dict:
+        if analysis_id.startswith("proj-"):
+            return self.export_project_sarif(analysis_id, revision)
+        if analysis_id.startswith("scan-"):
+            return self.export_local_scan_sarif(analysis_id, revision)
+        raise LookupError("analysis_not_found")
+
+    def run_ci_scan(
+        self,
+        target: str = ".",
+        *,
+        is_zip: bool = False,
+        policy: CiPolicyMode = "fail",
+        fail_on: CiSeverityThreshold = "high",
+        strict_partial: bool = False,
+        sarif_out: str | None = None,
+        save: bool = True,
+        root: Path | None = None,
+    ) -> CiPolicyResult:
+        """Run a non-interactive CI/CD project scan with explicit policy and optional SARIF output."""
+        base_root = Path.cwd() if root is None else root
+        active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
+        if is_zip:
+            report = scan_local_zip(
+                base_root, target, rulepack=active_pack, advisory_pack=active_advisories
+            )
+        else:
+            report = scan_local_directory(
+                base_root, target, rulepack=active_pack, advisory_pack=active_advisories
+            )
+        analysis_id: str | None = None
+        if save:
+            case = self._repository.save_project_scan(report)
+            analysis_id = case.id
+        written_sarif: str | None = None
+        if sarif_out is not None:
+            sarif_doc = project_report_to_sarif(report, analysis_id=analysis_id)
+            written_sarif = write_sarif_file(base_root, sarif_out, sarif_doc)
+        return evaluate_ci_policy(
+            report,
+            policy=policy,
+            fail_on=fail_on,
+            strict_partial=strict_partial,
+            analysis_id=analysis_id,
+            sarif_output=written_sarif,
+        )
 
     def answer_local_scan(self, analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:
         return self._repository.answer_local_scan(analysis_id, request)

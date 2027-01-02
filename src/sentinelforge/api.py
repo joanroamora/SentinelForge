@@ -7,11 +7,12 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParameter
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__
+from .advisory_pack import AdvisoryPackError, AdvisoryPackStatus
 from .argument_lineage import ArgumentInvestigationReceipt, LineageError
 from .case_agent import AgentInvestigateRequest
 from .contracts import AnalysisReport, DemoRevisionRequest, ReportRevision
@@ -118,6 +119,13 @@ def create_app(
         except RulepackError as error:
             raise HTTPException(status_code=error.http_status, detail=error.code) from error
 
+    @app.get("/v1/advisories/status", response_model=AdvisoryPackStatus)
+    def advisory_status_endpoint() -> AdvisoryPackStatus:
+        try:
+            return app.state.analysis_service.get_advisory_status()
+        except AdvisoryPackError as error:
+            raise HTTPException(status_code=error.http_status, detail=error.code) from error
+
     @app.post("/v1/project-scans", response_model=ProjectScanCase)
     async def project_scan_upload(
         request: Request, filename: str = Query(max_length=255)
@@ -131,7 +139,7 @@ def create_app(
                 return await run_in_threadpool(
                     app.state.analysis_service.create_zip_scan, label, bytes(content)
                 )
-            except (ProjectScanError, RulepackError) as error:
+            except (ProjectScanError, RulepackError, AdvisoryPackError) as error:
                 raise HTTPException(status_code=error.http_status, detail=error.code) from error
 
     @app.get("/v1/project-scans", response_model=list[ProjectScanCase])
@@ -149,6 +157,16 @@ def create_app(
         if case is None:
             raise HTTPException(status_code=404, detail="project_scan_not_found")
         return case
+
+    @app.get("/v1/project-scans/{analysis_id}/sarif")
+    def project_scan_sarif(
+        analysis_id: str, revision: int | None = Query(default=None, ge=1)
+    ) -> JSONResponse:
+        try:
+            doc = app.state.analysis_service.export_project_sarif(analysis_id, revision)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail="project_scan_not_found") from error
+        return JSONResponse(content=doc, media_type="application/sarif+json")
 
     @app.post("/v1/local-scans", response_model=ScanCase)
     async def scan_upload(request: Request, filename: str = Query(max_length=1024)) -> ScanCase:
@@ -282,6 +300,16 @@ def create_app(
         if case is None:
             raise HTTPException(status_code=404, detail="local_scan_not_found")
         return case
+
+    @app.get("/v1/local-scans/{analysis_id}/sarif")
+    def scan_sarif(
+        analysis_id: str, revision: int | None = Query(default=None, ge=1)
+    ) -> JSONResponse:
+        try:
+            doc = app.state.analysis_service.export_local_scan_sarif(analysis_id, revision)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail="local_scan_not_found") from error
+        return JSONResponse(content=doc, media_type="application/sarif+json")
 
     @app.post("/v1/local-scans/{analysis_id}/answers", response_model=ScanAnswerReceipt)
     def scan_answer(analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:

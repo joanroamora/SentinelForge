@@ -1,0 +1,66 @@
+name: SentinelForge Security Scan
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: sentinelforge-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sarif-scan:
+    name: SentinelForge CI Scan (SARIF 2.1.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          architecture: x64
+
+      - name: Create isolated virtual environment
+        run: python -m venv .venv
+
+      - name: Install SentinelForge in .venv
+        run: ./.venv/bin/python -m pip install -e .
+
+      - name: Run non-interactive CI scan and emit SARIF 2.1.0
+        env:
+          NO_COLOR: "1"
+        run: |
+          ./.venv/bin/python -m sentinelforge.cli --no-animation ci-scan src \
+            --policy warn \
+            --fail-on high \
+            --sarif-out sentinelforge.sarif \
+            --no-save \
+            --format pretty
+
+      - name: Upload SARIF artifact
+        if: always() && hashFiles('sentinelforge.sarif') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinelforge-sarif
+          path: sentinelforge.sarif
+          retention-days: 14
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('sentinelforge.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: sentinelforge.sarif
+          category: sentinelforge-static-sca
