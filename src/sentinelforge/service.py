@@ -34,7 +34,19 @@ from .llm.demo import demo_harness
 from .local_scan import LocalScanReport, scan_local_file, scan_source_bytes
 from .local_source import load_local_source
 from .monitor import MonitorAnswerReceipt, MonitorAnswerRequest, MonitorQuestion
+from .project_scan import (
+    ProjectScanCase,
+    scan_local_directory,
+    scan_local_zip,
+    scan_zip_bytes,
+)
 from .repository import ReportConflictError, SQLiteReportRepository
+from .rulepack import (
+    RulepackActionReceipt,
+    RulepackManager,
+    RulepackStatus,
+    RulepackVerifyReceipt,
+)
 from .scan_case import ScanAnswerReceipt, ScanCase
 from .simulation import DemoFixtureId, SimulationStartRequest, SimulationTrace
 from .source_review import (
@@ -51,8 +63,34 @@ from .workflow import WorkflowCheckpoint
 class AnalysisService:
     """Shared application entry point for demo history and bounded static scans."""
 
-    def __init__(self, database_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        database_path: str | Path | None = None,
+        *,
+        rulepack_dir: str | Path | None = None,
+    ) -> None:
         self._repository = SQLiteReportRepository(database_path)
+        self._rulepacks = RulepackManager(rulepack_dir)
+
+    def get_rulepack_status(self) -> RulepackStatus:
+        """Inspect the active declarative rulepack and rollback availability (offline)."""
+        return self._rulepacks.status()
+
+    def verify_rulepack_file(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> RulepackVerifyReceipt:
+        """Verify schema, SHA-256 integrity, and anti-ReDoS rules of a local JSON pack."""
+        return self._rulepacks.verify_file(Path.cwd() if root is None else root, relative_path)
+
+    def install_rulepack_file(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> RulepackActionReceipt:
+        """Verify, stage, and atomically activate a local declarative JSON rulepack."""
+        return self._rulepacks.install_file(Path.cwd() if root is None else root, relative_path)
+
+    def rollback_rulepack(self) -> RulepackActionReceipt:
+        """Atomically revert to the previous rulepack version or built-in pack."""
+        return self._rulepacks.rollback()
 
     def evaluate_builtin_corpus(self, corpus: BuiltinCorpus = BuiltinCorpus.baseline) -> EvaluationReport:
         """Measure fixed synthetic references locally without creating analysis records."""
@@ -78,6 +116,38 @@ class AnalysisService:
 
     def list_local_scans(self, *, limit: int = 25, offset: int = 0) -> list[ScanCase]:
         return self._repository.list_local_scans(limit=limit, offset=offset)
+
+    def create_directory_scan(
+        self, relative_path: str = ".", *, root: Path | None = None
+    ) -> ProjectScanCase:
+        active_pack, _ = self._rulepacks.load_active()
+        report = scan_local_directory(
+            Path.cwd() if root is None else root, relative_path, rulepack=active_pack
+        )
+        return self._repository.save_project_scan(report)
+
+    def create_zip_scan(self, label: str, archive_bytes: bytes) -> ProjectScanCase:
+        active_pack, _ = self._rulepacks.load_active()
+        return self._repository.save_project_scan(
+            scan_zip_bytes(label, archive_bytes, rulepack=active_pack)
+        )
+
+    def create_local_zip_scan(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> ProjectScanCase:
+        active_pack, _ = self._rulepacks.load_active()
+        report = scan_local_zip(
+            Path.cwd() if root is None else root, relative_path, rulepack=active_pack
+        )
+        return self._repository.save_project_scan(report)
+
+    def get_project_scan(
+        self, analysis_id: str, revision: int | None = None
+    ) -> ProjectScanCase | None:
+        return self._repository.get_project_scan(analysis_id, revision)
+
+    def list_project_scans(self, *, limit: int = 25, offset: int = 0) -> list[ProjectScanCase]:
+        return self._repository.list_project_scans(limit=limit, offset=offset)
 
     def answer_local_scan(self, analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:
         return self._repository.answer_local_scan(analysis_id, request)

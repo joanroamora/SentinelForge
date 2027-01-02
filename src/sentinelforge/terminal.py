@@ -87,6 +87,29 @@ _AGENT_ELIGIBLE_REASONS = {
     "expression_out_of_scope",
     "function_out_of_scope",
 }
+_SKIP_REASONS = {
+    "ignored_directory": "directorio ignorado",
+    "hidden_skipped": "oculto / .env omitido",
+    "symlink_skipped": "enlace simbólico omitido",
+    "non_regular_file": "archivo especial omitido",
+    "file_too_large": "supera 64 KiB",
+    "file_limit_exceeded": "supera límite de 100 archivos elegibles",
+    "project_size_limit": "supera límite total de 2 MiB",
+    "depth_limit_exceeded": "supera profundidad máxima",
+    "invalid_path": "ruta no válida omitida",
+    "read_error": "error de lectura",
+    "scan_timeout_budget": "límite de tiempo del proyecto alcanzado",
+}
+_FAMILY_LABELS = {
+    "F1_COMMAND_INJECTION": "F1 Inyección de comandos",
+    "F2_DYNAMIC_EXEC": "F2 Ejecución dinámica",
+    "F3_UNSAFE_DESERIALIZATION": "F3 Deserialización insegura",
+    "F4_SQL_INJECTION": "F4 Inyección SQL",
+    "F5_WEAK_CRYPTO_TLS": "F5 Criptografía / TLS débil",
+    "F6_XSS_AND_MEMORY": "F6 XSS / Memoria insegura",
+    "SEC_SECRETS": "Secretos redactados",
+    "INFRA_DOCKERFILE": "Infraestructura Dockerfile",
+}
 
 
 def _render_trace_tree(term: Console, trace: dict, prefix: str = "") -> None:
@@ -171,7 +194,27 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         origin.add_row("Huella del archivo", data["input_sha256"])
         term.print(Panel(origin, title="Referencias externas · entrada local", border_style="cyan"))
         data = {**data["evaluation"], "acceptance": data["acceptance"]}
-    if isinstance(data, list) and all(isinstance(item, dict) and "report" in item for item in data):
+    if (
+        isinstance(data, list)
+        and data
+        and all(isinstance(item, dict) and item.get("report_type") == "local_project_case"
+                for item in data)
+    ):
+        table = Table(box=box.SIMPLE_HEAVY, expand=True, header_style="bold cyan")
+        for column in ("Expediente", "Proyecto", "Tipo", "Archivos", "Señales", "Estado"):
+            table.add_column(column, overflow="fold")
+        for item in data:
+            rep = item["report"]
+            table.add_row(
+                item["id"][5:17],
+                safe_text(rep["project_label"]),
+                rep["input_kind"].upper(),
+                str(rep["files_scanned"]),
+                str(rep["total_signals"]),
+                item["status"],
+            )
+        term.print(Panel(table, title="Expedientes de proyecto · esta página", border_style="#24465c"))
+    elif isinstance(data, list) and all(isinstance(item, dict) and "report" in item for item in data):
         table = Table(box=box.SIMPLE_HEAVY, expand=True, header_style="bold cyan")
         for column in ("Expediente", "Archivo", "Señales", "Estado", "Rev."):
             table.add_column(column, overflow="fold")
@@ -181,6 +224,267 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         term.print(Panel(table, title="Expedientes guardados · esta página", border_style="#24465c"))
         if not data:
             term.print(" No hay expedientes. Empieza con: sentinelforge scan archivo.py")
+    elif isinstance(data, dict) and data.get("report_type") in {
+        "rulepack_status", "rulepack_verify", "rulepack_install", "rulepack_rollback",
+    }:
+        status_block = data.get("status", data)
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        if data["report_type"] == "rulepack_verify":
+            rows.add_row("Archivo verificado", safe_text(data["source_label"]))
+            rows.add_row("Integridad", Text("VALIDO (esquema + SHA-256 + anti-ReDoS)", style="bold cyan"))
+            title = "Verificación de rulepack · sin activar cambios"
+        elif data["report_type"] in {"rulepack_install", "rulepack_rollback"}:
+            rows.add_row("Acción", data["action"])
+            if data.get("previous_version"):
+                rows.add_row("Versión anterior", safe_text(data["previous_version"]))
+            title = (
+                "Instalación de rulepack declarativo"
+                if data["report_type"] == "rulepack_install"
+                else "Rollback de rulepack declarativo"
+            )
+        else:
+            rows.add_row("Origen activo", status_block["active_source"])
+            title = "Rulepack declarativo activo · offline-first"
+        rows.add_row("Paquete", f"{status_block['pack_id']}@{status_block['pack_version']}")
+        rows.add_row("SHA-256", status_block["pack_sha256"])
+        rows.add_row(
+            "Reglas activas",
+            f"{status_block['enabled_rules']} / {status_block['total_rules']}",
+        )
+        families = status_block.get("rules_by_family") or {}
+        if families:
+            fam_summary = ", ".join(
+                f"{_FAMILY_LABELS.get(k, k)} ({v})" for k, v in families.items()
+            )
+            rows.add_row("Familias", fam_summary)
+        if status_block.get("can_rollback") and status_block.get("rollback_target"):
+            rows.add_row("Rollback disponible", safe_text(status_block["rollback_target"]))
+        term.print(Panel(rows, title=title, border_style="cyan", padding=(1, 2)))
+    elif isinstance(data, dict) and data.get("report_type") in {
+        "local_project_case", "local_project_scan",
+    }:
+        report = data.get("report", data)
+        state = data["status"]
+        style = "red" if state == "ERROR" else "yellow" if state == "PARTIAL" else "cyan"
+        kind_label = "Archivo ZIP (en memoria)" if report["input_kind"] == "zip" else "Directorio local"
+        if state == "ERROR":
+            state_detail = "ERROR (ningún archivo elegible pudo completarse sin fallo técnico)"
+        elif state == "PARTIAL":
+            state_detail = (
+                f"PARTIAL ({report['total_signals']} señal(es), "
+                f"{report['files_with_errors']} error(es), "
+                f"{report['skipped_total']} omitido(s))"
+            )
+        else:
+            state_detail = "COMPLETED (sin coincidencias en el rulepack activo; no garantiza seguridad)"
+        info = Table.grid(padding=(0, 3))
+        info.add_column(style="dim")
+        info.add_column(overflow="fold")
+        info.add_row("Proyecto", safe_text(report["project_label"]))
+        info.add_row("Origen", kind_label)
+        info.add_row("Estado", Text(state_detail, style=style))
+        info.add_row(
+            "Motor",
+            f"{report['detector']} v{report['detector_version']} · Python {report['python_version']}",
+        )
+        rp_sha = (report.get("rulepack_sha256") or "")[:12]
+        rp_label = f"{report.get('rulepack_id', 'sentinelforge-core')}@{report.get('rulepack_version', '1.0.0')}"
+        if rp_sha:
+            rp_label += f" · sha256:{rp_sha}"
+        info.add_row("Rulepack", rp_label)
+        rules_list = report.get("rules") or []
+        info.add_row(
+            "Reglas evaluadas",
+            f"{len(rules_list)} regla(s): " + ", ".join(rules_list[:12])
+            + (" ..." if len(rules_list) > 12 else ""),
+        )
+        info.add_row("Modo", "Solo lectura · sin extracción a disco · sin ejecución · sin LLM")
+        info.add_row(
+            "Archivos revisados",
+            f"{report['files_scanned']} revisados · {report['files_with_signals']} con señales · "
+            f"{report['files_with_errors']} con errores",
+        )
+        info.add_row(
+            "Omitidos / otros",
+            f"{report['skipped_total']} omitido(s) · "
+            f"{report['non_python_files_ignored']} archivo(s) fuera de alcance",
+        )
+        info.add_row(
+            "Bytes revisados",
+            f"{report['total_bytes_scanned']:,} bytes / 2,097,152 máximo",
+        )
+        info.add_row("SHA-256", report["artifact_sha256"])
+        if data.get("id"):
+            info.add_row("Expediente", data["id"])
+            info.add_row("Revisión", str(data["revision"]))
+        term.print(
+            Panel(info, title="Informe de proyecto · qué se revisó", border_style=style, padding=(1, 2))
+        )
+        topology = report.get("topology") or {}
+        langs = topology.get("languages") or []
+        manifests = topology.get("manifests") or []
+        if langs or manifests or topology.get("top_level_dirs"):
+            topo_blocks = []
+            if langs:
+                lt = Table(box=box.SIMPLE, expand=True, header_style="bold cyan")
+                for col in ("Lenguaje", "Detectados", "Revisados", "Cobertura"):
+                    lt.add_column(col, overflow="fold")
+                for entry in langs:
+                    if entry["coverage"] == "ast_rules_active":
+                        cov = f"AST + secretos ({len(entry['active_rules'])} reglas AST)"
+                    elif entry["coverage"] == "secrets_only":
+                        cov = f"Secretos redactados ({len(entry['active_rules'])} reglas · sin AST aún)"
+                    else:
+                        cov = "Solo inventario (sin reglas activas)"
+                    lt.add_row(
+                        safe_text(entry["display_name"]),
+                        str(entry["files_detected"]),
+                        str(entry["files_analyzed"]),
+                        cov,
+                    )
+                topo_blocks.append(lt)
+            if manifests:
+                topo_blocks.append(Text("Manifiestos de paquetes y compilación:", style="bold"))
+                for man in manifests[:15]:
+                    deps_note = (
+                        f" · {man['dependency_count']} dep(s)"
+                        if man.get("dependency_count")
+                        else ""
+                    )
+                    topo_blocks.append(
+                        Text(
+                            f"  - {safe_text(man['relative_path'])} "
+                            f"({man['ecosystem']} · {man['kind']}{deps_note})"
+                        )
+                    )
+            hier_parts = []
+            if topology.get("top_level_dirs"):
+                hier_parts.append("Carpetas raíz: " + ", ".join(safe_text(d) for d in topology["top_level_dirs"][:10]))
+            if topology.get("package_roots"):
+                hier_parts.append("Raíces de paquete: " + ", ".join(safe_text(r) for r in topology["package_roots"][:8]))
+            if topology.get("max_depth"):
+                hier_parts.append(f"Profundidad máx.: {topology['max_depth']}")
+            if hier_parts:
+                topo_blocks.append(Text(" · ".join(hier_parts), style="dim"))
+            term.print(
+                Panel(
+                    Group(*topo_blocks),
+                    title=f"Arquitectura detectada ({topology.get('supported_languages', 10)} lenguajes objetivo)",
+                    border_style="#24465c",
+                )
+            )
+        flagged = [item for item in report["files"] if item["signals"]]
+        if flagged:
+            lines = []
+            for file_item in flagged:
+                lang_tag = file_item.get("language", "python")
+                lines.append(
+                    Text(f"{safe_text(file_item['relative_path'])} ({lang_tag})", style="bold cyan")
+                )
+                for signal in file_item["signals"]:
+                    loc = (
+                        f"línea {signal['line']}:{signal['column']} -> "
+                        f"{signal['end_line']}:{signal['end_column']}"
+                    )
+                    sev = str(signal.get("severity", "warning")).upper()
+                    cwe = signal.get("cwe", "")
+                    cwe_part = f" · {cwe}" if cwe else ""
+                    sig_style = "red" if sev == "CRITICAL" else "yellow"
+                    lines.append(
+                        Text(
+                            f"  - [{signal['rule_id']} · {sev}{cwe_part}] {signal['call']} · "
+                            f"{loc} · huella {signal['fingerprint'][:12]} (sin verificar)",
+                            style=sig_style,
+                        )
+                    )
+                    lines.append(Text("    " + safe_text(signal["message"]), style="dim"))
+                    if signal.get("remediation"):
+                        lines.append(
+                            Text("    Mitigación: " + safe_text(signal["remediation"]), style="dim")
+                        )
+                lines.append(Text(""))
+            term.print(
+                Panel(Group(*lines[:-1]), title="Hallazgos por archivo · riesgo sin verificar",
+                      border_style="yellow")
+            )
+        elif state != "ERROR":
+            term.print(
+                Panel(
+                    Group(
+                        Text(
+                            f"Se revisaron {report['files_scanned']} archivo(s) elegible(s) "
+                            f"con el rulepack {rp_label}."
+                        ),
+                        Text("No se encontraron coincidencias en las reglas activas.", style="bold cyan"),
+                        Text(
+                            "Esto NO revisa CVEs de dependencias ni flujo entre archivos, ni garantiza seguridad.",
+                            style="dim",
+                        ),
+                    ),
+                    title="Sin coincidencias en el rulepack activo",
+                    border_style="cyan",
+                )
+            )
+        errored = [item for item in report["files"] if item["status"] == "ERROR"]
+        if errored:
+            err_lines = [
+                Text(
+                    f"- {safe_text(item['relative_path'])}: "
+                    + ", ".join(err["code"] for err in item["errors"])
+                )
+                for item in errored
+            ]
+            term.print(
+                Panel(Group(*err_lines), title="Archivos con error técnico", border_style="red")
+            )
+        if report["skipped"]:
+            skip_lines = [
+                Text(
+                    f"- {safe_text(item['relative_path'])} · "
+                    + _SKIP_REASONS.get(item["reason"], item["reason"])
+                )
+                for item in report["skipped"][:30]
+            ]
+            if report["skipped_total"] > 30:
+                skip_lines.append(
+                    Text(
+                        f"... y {report['skipped_total'] - 30} entrada(s) omitida(s) adicional(es).",
+                        style="dim",
+                    )
+                )
+            term.print(
+                Panel(Group(*skip_lines), title="Entradas omitidas (transparencia de alcance)",
+                      border_style="#24465c")
+            )
+        if report.get("limitations"):
+            limits = [Text("- " + safe_text(item)) for item in report["limitations"]]
+            term.print(
+                Panel(Group(*limits), title="Alcance y qué NO se revisó (limitaciones)",
+                      border_style="#24465c")
+            )
+        next_steps = []
+        if data.get("id"):
+            next_steps.append(
+                f"- Reabrir este expediente: sentinelforge project-report {data['id']} --format pretty"
+            )
+        if flagged:
+            sample = safe_text(flagged[0]["relative_path"])
+            target_hint = (
+                f"{safe_text(report['project_label'])}/{sample}"
+                if report["input_kind"] == "directory"
+                else sample
+            )
+            next_steps.append(
+                f"- Para corroboración, trazado e investigador IA sobre un archivo concreto: "
+                f"sentinelforge scan {target_hint} --format pretty"
+            )
+        if next_steps:
+            term.print(
+                Panel(Group(*(Text(s) for s in next_steps)), title="Siguientes pasos",
+                      border_style="#24465c")
+            )
     elif isinstance(data, dict) and (data.get("report_type") == "llm_status" or
             (data.get("report_type") == "llm_run" and data.get("prompt_id") == "context-question.v1")):
         rows = Table.grid(padding=(0, 3))

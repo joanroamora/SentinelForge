@@ -154,7 +154,7 @@ def test_legacy_component_versions_and_rows_survive_new_detector(tmp_path, monke
     new_case = restarted.create_source_scan("same.py", module_source)
     assert new_case.report.detector_version == "1.8" and new_case.id != old_case.id
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert set(before).issubset(set(connection.execute("SELECT record_json FROM local_scan_revisions").fetchall()))
 
 

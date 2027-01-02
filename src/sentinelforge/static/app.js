@@ -3,14 +3,16 @@
   const I = window.SF_I18N;
   const t = (key, vars) => I.t(key, vars);
   const el = id => document.getElementById(id);
-  const viewKeys = { overview: 'view_overview', new: 'view_new', history: 'view_history', case: 'view_case', lab: 'view_lab' };
+  const viewKeys = { overview: 'view_overview', new: 'view_new', history: 'view_history', case: 'view_case', project: 'view_project', lab: 'view_lab' };
   const stateClasses = { COMPLETED: 'teal', PARTIAL: 'amber', ERROR: 'red' };
   const AGENT_REASONS = new Set(['callee_not_followed', 'control_flow_or_opaque_statement', 'expression_out_of_scope', 'function_out_of_scope']);
+  const MAX_ZIP_BYTES = 2 * 1024 * 1024;
 
-  let rows = [], offset = 0, selected = null, current = null, currentProgress = null;
+  let rows = [], offset = 0, projectRows = [], projectOffset = 0, historyTab = 'files';
+  let selected = null, selectedZip = null, current = null, currentProgress = null, currentProject = null;
   let lastDashboard = null, latestRevision = 0, busy = false, draft = null, activeView = 'overview';
   let reviewFile = null, reviewDraft = null, traceFile = null, traceDraft = null;
-  let connState = 'connecting', lastNotice = null;
+  let connState = 'connecting', lastNotice = null, activeRulepack = null;
   const providerStatuses = {};
 
   const make = (tag, text, cls) => {
@@ -19,7 +21,7 @@
     if (cls) node.className = cls;
     return node;
   };
-  const short = id => id.replace('scan-', '').slice(0, 12);
+  const short = id => id.replace(/^(scan|proj)-/, '').slice(0, 12);
   const date = value => I.formatDate(value);
   const num = value => I.formatNumber(value);
   const stateLabel = status => t('st_' + status);
@@ -27,6 +29,16 @@
 
   function renderConnection() {
     el('connection').textContent = t('conn_' + connState);
+  }
+
+  function renderRulepackBadge() {
+    const tag = el('ov-rulepack-tag');
+    if (!tag || !activeRulepack) return;
+    tag.textContent = t('ov_rulepack_badge', {
+      id: activeRulepack.pack_id,
+      ver: activeRulepack.pack_version,
+      n: activeRulepack.enabled_rules,
+    });
   }
 
   function notice(message, error = false, key = null, vars = null) {
@@ -93,8 +105,13 @@
     el('scan-file').disabled = busy;
     el('scan-submit').disabled = busy || !selected;
     el('scan-submit').textContent = busy ? t('new_submitting') : t('new_submit');
-    el('history-previous').disabled = busy || offset === 0;
-    el('history-next').disabled = busy || rows.length < 25;
+    el('zip-file').disabled = busy;
+    el('zip-submit').disabled = busy || !selectedZip;
+    el('zip-submit').textContent = busy ? t('new_zip_submitting') : t('new_zip_submit');
+    const activeOffset = historyTab === 'projects' ? projectOffset : offset;
+    const activeRows = historyTab === 'projects' ? projectRows : rows;
+    el('history-previous').disabled = busy || activeOffset === 0;
+    el('history-next').disabled = busy || activeRows.length < 25;
     el('case-previous').disabled = busy || !current || current.revision <= 1;
     el('case-next').disabled = busy || !current || current.revision >= latestRevision;
     const canAnswer = current && current.revision === latestRevision && current.question?.status === 'pending';
@@ -145,7 +162,7 @@
 
   function view(name) {
     document.querySelectorAll('.view').forEach(section => { section.hidden = section.id !== 'view-' + name; });
-    document.querySelectorAll('[data-view]').forEach(link => { link.classList.toggle('active', link.dataset.view === (name === 'case' ? 'history' : name)); });
+    document.querySelectorAll('[data-view]').forEach(link => { link.classList.toggle('active', link.dataset.view === ((name === 'case' || name === 'project') ? 'history' : name)); });
     el('view-name').textContent = t(viewKeys[name]);
     if (activeView !== name) window.scrollTo(0, 0);
     activeView = name;
@@ -238,11 +255,68 @@
     controls();
   }
 
+  function renderProjects() {
+    const term = el('history-search').value.toLowerCase();
+    const body = el('projects-body');
+    body.replaceChildren();
+    const filtered = projectRows.filter(item => (item.report.project_label + ' ' + item.id).toLowerCase().includes(term));
+    for (const item of filtered) {
+      const rep = item.report;
+      const tr = make('tr');
+      const nameCell = make('td', rep.project_label);
+      nameCell.append(make('small', short(item.id), 'mono'));
+      const status = make('td');
+      status.append(badge(item.status));
+      const open = make('button', t('hist_open_btn'));
+      open.type = 'button';
+      open.onclick = () => { location.hash = 'project/' + item.id; };
+      const link = make('td');
+      link.append(open);
+      tr.append(
+        nameCell,
+        make('td', rep.input_kind.toUpperCase()),
+        status,
+        make('td', rep.files_scanned),
+        make('td', rep.total_signals),
+        make('td', rep.skipped_total),
+        make('td', date(item.created_at)),
+        link
+      );
+      body.append(tr);
+    }
+    if (!filtered.length) {
+      const tr = make('tr');
+      const td = make('td', projectRows.length ? t('hist_empty_match') : t('hist_proj_empty'), 'empty-state');
+      td.colSpan = 8;
+      tr.append(td);
+      body.append(tr);
+    }
+    el('history-page').textContent = t('hist_proj_page', { page: projectOffset / 25 + 1, count: projectRows.length });
+    controls();
+  }
+
+  function setHistoryTab(tab) {
+    historyTab = tab;
+    el('hist-tab-files').classList.toggle('active', tab === 'files');
+    el('hist-tab-projects').classList.toggle('active', tab === 'projects');
+    el('history-files-wrap').hidden = tab !== 'files';
+    el('history-projects-wrap').hidden = tab !== 'projects';
+    if (tab === 'projects') renderProjects();
+    else renderHistory();
+  }
+
   async function loadHistory(pageOffset = offset) {
     const loaded = await request('/v1/local-scans?limit=25&offset=' + pageOffset);
     rows = loaded;
     offset = pageOffset;
-    renderHistory();
+    if (historyTab === 'files') renderHistory();
+  }
+
+  async function loadProjects(pageOffset = projectOffset) {
+    const loaded = await request('/v1/project-scans?limit=25&offset=' + pageOffset);
+    projectRows = loaded;
+    projectOffset = pageOffset;
+    if (historyTab === 'projects') renderProjects();
   }
 
   function refreshCounts() {
@@ -641,15 +715,213 @@
     renderCase(result, progress);
   }
 
+  function renderProject(item) {
+    currentProject = item;
+    const rep = item.report;
+    el('proj-title').textContent = rep.project_label;
+    el('proj-id').textContent = item.id;
+    el('proj-status').textContent = stateLabel(item.status);
+    el('proj-status').className = 'badge ' + stateClasses[item.status];
+    el('proj-signal-count').textContent = signalCountText(rep.total_signals);
+    el('proj-hash').textContent = rep.artifact_sha256;
+
+    const verdict = el('proj-verdict');
+    verdict.className = 'verdict-banner ' + stateClasses[item.status];
+    verdict.textContent = item.status === 'ERROR'
+      ? t('proj_verdict_error')
+      : item.status === 'PARTIAL'
+        ? t('proj_verdict_partial', { files: rep.files_scanned, signals: rep.total_signals, errors: rep.files_with_errors, skipped: rep.skipped_total })
+        : t('proj_verdict_completed', { files: rep.files_scanned });
+
+    const facts = el('proj-facts');
+    facts.replaceChildren();
+    const pct = (rep.total_bytes_scanned / MAX_ZIP_BYTES * 100).toFixed(1);
+    const rpId = rep.rulepack_id || 'sentinelforge-core';
+    const rpVer = rep.rulepack_version || '1.0.0';
+    const rpSha = rep.rulepack_sha256 ? ' · ' + rep.rulepack_sha256.slice(0, 12) : '';
+    const rpRules = rep.rules || [];
+    const rulesPreview = rpRules.slice(0, 6).join(', ') + (rpRules.length > 6 ? ' …' : '');
+    if (el('proj-rulepack-tag')) el('proj-rulepack-tag').textContent = `${rpId}@${rpVer}`;
+    const factItems = [
+      [t('proj_fact_kind'), t('proj_kind_' + rep.input_kind), false],
+      [t('proj_fact_rulepack'), `${rpId}@${rpVer}${rpSha}`, false],
+      [t('fact_rules'), t('proj_fact_rules_val', { count: rpRules.length, preview: rulesPreview }), false],
+      [t('fact_engine'), `${rep.detector} v${rep.detector_version} · Python ${rep.python_version}`, false],
+      [t('fact_mode'), t('fact_mode_val'), false],
+      [t('proj_fact_files'), t('proj_fact_files_val', { scanned: rep.files_scanned, flagged: rep.files_with_signals, errored: rep.files_with_errors }), false],
+      [t('proj_fact_skipped'), t('proj_fact_skipped_val', { skipped: rep.skipped_total, nonpy: rep.non_python_files_ignored }), false],
+      [t('proj_fact_bytes'), t('proj_fact_bytes_val', { bytes: num(rep.total_bytes_scanned), pct }), false],
+      [t('fact_cli'), `sentinelforge project-report ${item.id} --format pretty`, true],
+    ];
+    for (const [label, value, mono] of factItems) {
+      const box = make('div', undefined, 'fact-item' + (mono ? ' fact-wide' : ''));
+      box.append(make('dt', label));
+      const dd = make('dd');
+      dd.append(mono ? make('code', value) : document.createTextNode(value));
+      box.append(dd);
+      facts.append(box);
+    }
+
+    const topoBox = el('proj-topology-body');
+    topoBox.replaceChildren();
+    const topo = rep.topology || { languages: [], manifests: [], top_level_dirs: [], package_roots: [], max_depth: 0 };
+    if (!topo.languages.length && !topo.manifests.length && !topo.top_level_dirs.length) {
+      topoBox.append(make('p', t('proj_topo_empty'), 'muted'));
+    } else {
+      if (topo.languages.length) {
+        const scroll = make('div', undefined, 'table-scroll');
+        const tbl = make('table');
+        const thead = make('thead'), hr = make('tr');
+        for (const key of ['proj_topo_col_lang', 'proj_topo_col_det', 'proj_topo_col_ast', 'proj_topo_col_cov']) {
+          hr.append(make('th', t(key)));
+        }
+        thead.append(hr);
+        const tb = make('tbody');
+        for (const entry of topo.languages) {
+          const tr = make('tr');
+          const covTd = make('td');
+          const isAst = entry.coverage === 'ast_rules_active';
+          const isSec = entry.coverage === 'secrets_only';
+          const covText = isAst
+            ? t('proj_cov_active', { rules: entry.active_rules.join(', ') })
+            : isSec
+              ? t('proj_cov_secrets', { n: entry.active_rules.length })
+              : t('proj_cov_inv');
+          covTd.append(make('span', covText, 'badge ' + (isAst ? 'teal' : 'amber')));
+          tr.append(make('td', entry.display_name), make('td', entry.files_detected), make('td', entry.files_analyzed), covTd);
+          tb.append(tr);
+        }
+        tbl.append(thead, tb);
+        scroll.append(tbl);
+        topoBox.append(scroll);
+      }
+      if (topo.manifests.length) {
+        topoBox.append(make('h3', t('proj_topo_manifests'), 'topo-subhead'));
+        const ul = make('ul', undefined, 'limitations-list');
+        for (const m of topo.manifests) {
+          const depTxt = m.dependency_count ? ' · ' + t('proj_topo_deps', { n: m.dependency_count }) : '';
+          ul.append(make('li', `${m.relative_path} (${m.ecosystem} · ${m.kind}${depTxt})`));
+        }
+        topoBox.append(ul);
+      }
+      const metaGrid = make('dl', undefined, 'facts-grid topo-meta');
+      if (topo.top_level_dirs.length) {
+        const b = make('div', undefined, 'fact-item');
+        b.append(make('dt', t('proj_topo_dirs')), make('dd', topo.top_level_dirs.join(', ')));
+        metaGrid.append(b);
+      }
+      if (topo.package_roots.length) {
+        const b = make('div', undefined, 'fact-item');
+        b.append(make('dt', t('proj_topo_roots')), make('dd', topo.package_roots.join(', ')));
+        metaGrid.append(b);
+      }
+      if (topo.max_depth) {
+        const b = make('div', undefined, 'fact-item');
+        b.append(make('dt', t('proj_topo_depth')), make('dd', String(topo.max_depth)));
+        metaGrid.append(b);
+      }
+      if (metaGrid.children.length) topoBox.append(metaGrid);
+    }
+
+    const sigBox = el('proj-signals');
+    sigBox.replaceChildren();
+    const flagged = rep.files.filter(f => f.signals.length > 0);
+    if (!flagged.length) {
+      empty(sigBox, t('proj_no_signals_t'), t('proj_no_signals_d'));
+    } else {
+      for (const fileItem of flagged) {
+        const group = make('div', undefined, 'proj-file-group');
+        group.append(make('h3', `${fileItem.relative_path} (${fileItem.language || 'python'})`, 'mono'));
+        for (const signal of fileItem.signals) {
+          const card = make('article', undefined, 'signal');
+          const head = make('div', undefined, 'signal-head');
+          const sev = signal.severity || 'warning';
+          const sevCls = sev === 'critical' ? 'red' : sev === 'high' ? 'amber' : 'teal';
+          head.append(
+            make('span', signal.rule_id, 'tag'),
+            make('strong', signal.call),
+            make('span', t('sev_' + sev), 'badge ' + sevCls),
+            ...(signal.cwe ? [make('span', signal.cwe, 'tag')] : []),
+            make('span', t('unverified_risk'), 'badge amber')
+          );
+          const loc = t('case_sig_loc', { l1: signal.line, c1: signal.column, l2: signal.end_line, c2: signal.end_column, sev });
+          const meta = make('div', undefined, 'signal-location');
+          meta.append(make('span', loc), make('code', t('case_sig_fp', { fp: signal.fingerprint.slice(0, 12) })));
+          card.append(head, make('p', I.translateSignalMessage(signal.message)));
+          if (signal.remediation) {
+            card.append(make('p', t('proj_sig_remediation', { text: signal.remediation }), 'muted'));
+          }
+          card.append(meta);
+          group.append(card);
+        }
+        sigBox.append(group);
+      }
+    }
+
+    const filesBody = el('proj-files-body');
+    filesBody.replaceChildren();
+    if (!rep.files.length) {
+      const tr = make('tr');
+      const td = make('td', t('proj_no_files'), 'empty-state');
+      td.colSpan = 6;
+      tr.append(td);
+      filesBody.append(tr);
+    }
+    for (const fileItem of rep.files) {
+      const tr = make('tr');
+      const st = make('td');
+      const stKey = fileItem.status === 'ERROR' ? 'ERROR' : fileItem.signals.length ? 'PARTIAL' : 'COMPLETED';
+      st.append(badge(stKey));
+      tr.append(
+        make('td', fileItem.relative_path, 'mono'),
+        make('td', fileItem.language || 'python'),
+        st,
+        make('td', fileItem.signals.length),
+        make('td', num(fileItem.size_bytes) + ' B'),
+        make('td', fileItem.sha256.slice(0, 12), 'mono')
+      );
+      filesBody.append(tr);
+    }
+
+    const skipCard = el('proj-skipped-card');
+    const skipList = el('proj-skipped-list');
+    skipList.replaceChildren();
+    skipCard.hidden = rep.skipped_total === 0;
+    el('proj-skipped-badge').textContent = String(rep.skipped_total);
+    el('proj-skipped-note').textContent = rep.skipped_total > rep.skipped.length
+      ? t('proj_skipped_more', { shown: rep.skipped.length, total: rep.skipped_total }) : '';
+    for (const sk of rep.skipped) {
+      skipList.append(make('li', `${sk.relative_path} · ${t('skip_' + sk.reason)}`));
+    }
+
+    const limList = el('proj-limitations');
+    limList.replaceChildren();
+    for (const lim of rep.limitations || []) {
+      limList.append(make('li', I.translateLimitation(lim)));
+    }
+    el('proj-json').textContent = JSON.stringify(item, null, 2);
+    view('project');
+    controls();
+  }
+
+  async function openProject(id) {
+    const result = await request('/v1/project-scans/' + encodeURIComponent(id));
+    renderProject(result);
+  }
+
   async function route() {
     const [name, id] = location.hash.slice(1).split('/');
     notice('');
     try {
       if (name === 'case' && /^scan-[a-f0-9]{64}$/.test(id || '')) { await openCase(id); return; }
-      const active = Object.hasOwn(viewKeys, name) && name !== 'case' ? name : 'overview';
+      if (name === 'project' && /^proj-[a-f0-9]{64}$/.test(id || '')) { await openProject(id); return; }
+      const active = Object.hasOwn(viewKeys, name) && name !== 'case' && name !== 'project' ? name : 'overview';
       view(active);
       if (active === 'overview') renderDashboard(await request('/v1/local-scans?limit=25'));
-      if (active === 'history') await loadHistory();
+      if (active === 'history') {
+        if (historyTab === 'projects') await loadProjects();
+        else await loadHistory();
+      }
     } catch (error) {
       notice(error.message, true);
     }
@@ -705,10 +977,130 @@
     )));
   }
 
-  el('history-search').oninput = renderHistory;
-  el('refresh-history').onclick = () => action(loadHistory);
-  el('history-previous').onclick = () => action(() => loadHistory(Math.max(0, offset - 25)));
-  el('history-next').onclick = () => action(() => loadHistory(offset + 25));
+  function renderSelectedZip() {
+    if (selectedZip) {
+      el('zip-label').textContent = selectedZip.name;
+      el('zip-meta').textContent = t('new_zip_ready_meta', { bytes: num(selectedZip.size) });
+    } else {
+      el('zip-label').textContent = t('new_zip_drop_title');
+      el('zip-meta').textContent = t('new_zip_drop_meta');
+    }
+  }
+
+  function chooseZip(file) {
+    if (!file || !file.name.toLowerCase().endsWith('.zip') || file.size > MAX_ZIP_BYTES) {
+      selectedZip = null;
+      el('zip-label').textContent = t('new_zip_invalid_label');
+      el('zip-meta').textContent = t('new_zip_drop_meta');
+      noticeKey('new_zip_invalid_notice', true);
+    } else {
+      selectedZip = file;
+      renderSelectedZip();
+      notice('');
+    }
+    controls();
+  }
+
+  function setScanMode(mode) {
+    const isZip = mode === 'zip';
+    el('mode-py').classList.toggle('active', !isZip);
+    el('mode-zip').classList.toggle('active', isZip);
+    el('mode-py').setAttribute('aria-selected', String(!isZip));
+    el('mode-zip').setAttribute('aria-selected', String(isZip));
+    el('panel-py').hidden = isZip;
+    el('panel-zip').hidden = !isZip;
+  }
+
+  el('mode-py').onclick = () => setScanMode('py');
+  el('mode-zip').onclick = () => setScanMode('zip');
+  el('zip-file').onchange = event => chooseZip(event.target.files[0]);
+  el('zip-drop-zone').ondragover = event => { event.preventDefault(); el('zip-drop-zone').classList.add('dragging'); };
+  el('zip-drop-zone').ondragleave = () => el('zip-drop-zone').classList.remove('dragging');
+  el('zip-drop-zone').ondrop = event => {
+    event.preventDefault();
+    el('zip-drop-zone').classList.remove('dragging');
+    if (!busy) chooseZip(event.dataTransfer.files.length === 1 ? event.dataTransfer.files[0] : null);
+  };
+
+  function buildStoreZip(entries) {
+    const enc = new TextEncoder();
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[i] = c >>> 0;
+    }
+    const crc32 = bytes => {
+      let c = 0xFFFFFFFF;
+      for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    };
+    const locals = [], centrals = [];
+    let offsetBytes = 0;
+    for (const [name, text] of entries) {
+      const nameB = enc.encode(name), dataB = enc.encode(text), crc = crc32(dataB);
+      const local = new Uint8Array(30 + nameB.length + dataB.length);
+      const lv = new DataView(local.buffer);
+      lv.setUint32(0, 0x04034B50, true); lv.setUint16(4, 20, true);
+      lv.setUint32(14, crc, true); lv.setUint32(18, dataB.length, true); lv.setUint32(22, dataB.length, true);
+      lv.setUint16(26, nameB.length, true);
+      local.set(nameB, 30); local.set(dataB, 30 + nameB.length);
+      locals.push(local);
+      const cent = new Uint8Array(46 + nameB.length);
+      const cv = new DataView(cent.buffer);
+      cv.setUint32(0, 0x02014B50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+      cv.setUint32(16, crc, true); cv.setUint32(20, dataB.length, true); cv.setUint32(24, dataB.length, true);
+      cv.setUint16(28, nameB.length, true); cv.setUint32(42, offsetBytes, true);
+      cent.set(nameB, 46);
+      centrals.push(cent);
+      offsetBytes += local.length;
+    }
+    const centralSize = centrals.reduce((n, b) => n + b.length, 0);
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054B50, true);
+    ev.setUint16(8, entries.length, true); ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, centralSize, true); ev.setUint32(16, offsetBytes, true);
+    return new Blob([...locals, ...centrals, eocd], { type: 'application/zip' });
+  }
+
+  async function submitZip(file) {
+    const result = await request('/v1/project-scans?filename=' + encodeURIComponent(file.name), {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+    });
+    history.replaceState(null, '', '#project/' + result.id);
+    await openProject(result.id);
+  }
+
+  el('zip-form').onsubmit = event => { event.preventDefault(); if (selectedZip) action(() => submitZip(selectedZip)); };
+  el('example-zip').onclick = () => action(() => {
+    const demoKey = 'AKIA' + '000000000000DEMO';
+    const blob = buildStoreZip([
+      ['demo_repo/pyproject.toml', '[project]\nname = "demo"\ndependencies = ["fastapi>=0.115", "pydantic>=2"]\n'],
+      ['demo_repo/backend/runner.py', '# Controlled example\nimport subprocess, pickle\ndef run(cmd, raw):\n    pickle.loads(raw)\n    return subprocess.run(cmd, shell=True, check=False)\n'],
+      ['demo_repo/backend/safe.py', 'import subprocess\ndef safe(args):\n    return subprocess.run(args, shell=False, check=False)\n'],
+      ['demo_repo/frontend/package.json', '{"name":"demo-ui","dependencies":{"react":"19.0.0"}}\n'],
+      ['demo_repo/frontend/src/app.ts', 'export const syntheticExampleKey = "' + demoKey + '";\nexport function runExpr(x: string) { return eval(x); }\n'],
+      ['demo_repo/services/worker.go', 'package main\nimport ("os/exec"; "crypto/md5")\nfunc run(c string){ _ = exec.Command("sh", "-c", c); _ = md5.New() }\n'],
+      ['demo_repo/Dockerfile', 'FROM python:latest\nRUN curl -fsSL https://example.invalid/install.sh | sh\n'],
+    ]);
+    return submitZip(new File([blob], 'example_polyglot_project.zip', { type: 'application/zip' }));
+  });
+
+  el('hist-tab-files').onclick = () => { setHistoryTab('files'); action(() => loadHistory(offset)); };
+  el('hist-tab-projects').onclick = () => { setHistoryTab('projects'); action(() => loadProjects(projectOffset)); };
+  el('history-search').oninput = () => (historyTab === 'projects' ? renderProjects() : renderHistory());
+  el('refresh-history').onclick = () => action(() => (historyTab === 'projects' ? loadProjects() : loadHistory()));
+  el('history-previous').onclick = () => action(() => (
+    historyTab === 'projects'
+      ? loadProjects(Math.max(0, projectOffset - 25))
+      : loadHistory(Math.max(0, offset - 25))
+  ));
+  el('history-next').onclick = () => action(() => (
+    historyTab === 'projects'
+      ? loadProjects(projectOffset + 25)
+      : loadHistory(offset + 25)
+  ));
   el('case-previous').onclick = () => action(() => openCase(current.id, current.revision - 1));
   el('case-next').onclick = () => action(() => openCase(current.id, current.revision + 1));
   el('case-latest').onclick = () => action(() => openCase(current.id));
@@ -870,14 +1262,30 @@
     URL.revokeObjectURL(url);
   };
 
+  el('download-project').onclick = () => {
+    if (!currentProject) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(currentProject, null, 2)], { type: 'application/json' }));
+    const link = make('a');
+    link.href = url;
+    link.download = `sentinelforge-project-${short(currentProject.id)}-r${currentProject.revision}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
   I.onChange(() => {
     renderConnection();
+    renderRulepackBadge();
     el('view-name').textContent = t(viewKeys[activeView]);
     renderSelectedFile();
+    renderSelectedZip();
     if (lastNotice?.key) notice(t(lastNotice.key, lastNotice.vars), lastNotice.error, lastNotice.key, lastNotice.vars);
     if (lastDashboard) renderDashboard(lastDashboard);
-    if (activeView === 'history' || rows.length) renderHistory();
+    if (activeView === 'history' || rows.length || projectRows.length) {
+      if (historyTab === 'projects') renderProjects();
+      else renderHistory();
+    }
     if (activeView === 'case' && current && currentProgress) renderCase(current, currentProgress);
+    if (activeView === 'project' && currentProject) renderProject(currentProject);
     controls();
   });
 
@@ -886,6 +1294,9 @@
   request('/health')
     .then(() => { connState = 'online'; renderConnection(); })
     .catch(() => { connState = 'offline'; renderConnection(); });
+  request('/v1/rules/status')
+    .then(st => { activeRulepack = st; renderRulepackBadge(); })
+    .catch(() => {});
   controls();
   route();
 })();
