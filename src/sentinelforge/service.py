@@ -34,6 +34,12 @@ from .llm.demo import demo_harness
 from .local_scan import LocalScanReport, scan_local_file, scan_source_bytes
 from .local_source import load_local_source
 from .monitor import MonitorAnswerReceipt, MonitorAnswerRequest, MonitorQuestion
+from .project_scan import (
+    ProjectScanCase,
+    scan_local_directory,
+    scan_local_zip,
+    scan_zip_bytes,
+)
 from .repository import ReportConflictError, SQLiteReportRepository
 from .scan_case import ScanAnswerReceipt, ScanCase
 from .simulation import DemoFixtureId, SimulationStartRequest, SimulationTrace
@@ -78,6 +84,29 @@ class AnalysisService:
 
     def list_local_scans(self, *, limit: int = 25, offset: int = 0) -> list[ScanCase]:
         return self._repository.list_local_scans(limit=limit, offset=offset)
+
+    def create_directory_scan(
+        self, relative_path: str = ".", *, root: Path | None = None
+    ) -> ProjectScanCase:
+        report = scan_local_directory(Path.cwd() if root is None else root, relative_path)
+        return self._repository.save_project_scan(report)
+
+    def create_zip_scan(self, label: str, archive_bytes: bytes) -> ProjectScanCase:
+        return self._repository.save_project_scan(scan_zip_bytes(label, archive_bytes))
+
+    def create_local_zip_scan(
+        self, relative_path: str, *, root: Path | None = None
+    ) -> ProjectScanCase:
+        report = scan_local_zip(Path.cwd() if root is None else root, relative_path)
+        return self._repository.save_project_scan(report)
+
+    def get_project_scan(
+        self, analysis_id: str, revision: int | None = None
+    ) -> ProjectScanCase | None:
+        return self._repository.get_project_scan(analysis_id, revision)
+
+    def list_project_scans(self, *, limit: int = 25, offset: int = 0) -> list[ProjectScanCase]:
+        return self._repository.list_project_scans(limit=limit, offset=offset)
 
     def answer_local_scan(self, analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:
         return self._repository.answer_local_scan(analysis_id, request)

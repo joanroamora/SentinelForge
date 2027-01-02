@@ -16,6 +16,7 @@ from .llm import LLMError
 from .llm.demo import demo_harness, run_demo
 from .local_source import LocalSourceError
 from .monitor import MonitorAnswerRequest, MonitorConflictError
+from .project_scan import ProjectScanError
 from .service import AnalysisService
 from .simulation import DemoFixtureId
 from .source_review import SourceReviewError
@@ -186,6 +187,70 @@ def scan(file: str, output: Annotated[OutputFormat, typer.Option("--format")] = 
     emit(case, output)
     if case.status == "ERROR":
         raise typer.Exit(code=2)
+
+
+@app.command()
+def scan_dir(
+    directory: Annotated[str, typer.Argument(help="Directorio relativo al proyecto actual.")] = ".",
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Analiza un directorio local de forma acotada (sin seguir symlinks ni ejecutar código)."""
+    try:
+        if human_output(output):
+            with console().status("Inspeccionando directorio y guardando expediente…", spinner="dots"):
+                case = AnalysisService().create_directory_scan(directory)
+        else:
+            case = AnalysisService().create_directory_scan(directory)
+    except (ProjectScanError, LocalSourceError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(case, output)
+    if case.status == "ERROR":
+        raise typer.Exit(code=2)
+
+
+@app.command()
+def scan_zip(
+    file: str,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Analiza un archivo .zip local en memoria (sin extraer a disco ni ejecutar código)."""
+    try:
+        if human_output(output):
+            with console().status("Inspeccionando archivo ZIP en memoria…", spinner="dots"):
+                case = AnalysisService().create_local_zip_scan(file)
+        else:
+            case = AnalysisService().create_local_zip_scan(file)
+    except (ProjectScanError, LocalSourceError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(case, output)
+    if case.status == "ERROR":
+        raise typer.Exit(code=2)
+
+
+@app.command()
+def project_scans(
+    limit: Annotated[int, typer.Option(min=1, max=100)] = 25,
+    offset: Annotated[int, typer.Option(min=0)] = 0,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Lista expedientes de proyecto (directorios y ZIP) guardados en SQLite."""
+    emit(AnalysisService().list_project_scans(limit=limit, offset=offset), output)
+
+
+@app.command()
+def project_report(
+    analysis_id: str,
+    revision: Annotated[int | None, typer.Option(min=1)] = None,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Recupera el informe consolidado de un expediente de proyecto."""
+    case = AnalysisService().get_project_scan(analysis_id, revision)
+    if case is None:
+        typer.echo("project_scan_not_found", err=True)
+        raise typer.Exit(code=2)
+    emit(case, output)
 
 
 @app.command()

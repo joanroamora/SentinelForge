@@ -87,6 +87,19 @@ _AGENT_ELIGIBLE_REASONS = {
     "expression_out_of_scope",
     "function_out_of_scope",
 }
+_SKIP_REASONS = {
+    "ignored_directory": "directorio ignorado",
+    "hidden_skipped": "oculto / .env omitido",
+    "symlink_skipped": "enlace simbólico omitido",
+    "non_regular_file": "archivo especial omitido",
+    "file_too_large": "supera 64 KiB",
+    "file_limit_exceeded": "supera límite de 100 archivos .py",
+    "project_size_limit": "supera límite total de 2 MiB",
+    "depth_limit_exceeded": "supera profundidad máxima",
+    "invalid_path": "ruta no válida omitida",
+    "read_error": "error de lectura",
+    "scan_timeout_budget": "límite de tiempo del proyecto alcanzado",
+}
 
 
 def _render_trace_tree(term: Console, trace: dict, prefix: str = "") -> None:
@@ -171,7 +184,27 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         origin.add_row("Huella del archivo", data["input_sha256"])
         term.print(Panel(origin, title="Referencias externas · entrada local", border_style="cyan"))
         data = {**data["evaluation"], "acceptance": data["acceptance"]}
-    if isinstance(data, list) and all(isinstance(item, dict) and "report" in item for item in data):
+    if (
+        isinstance(data, list)
+        and data
+        and all(isinstance(item, dict) and item.get("report_type") == "local_project_case"
+                for item in data)
+    ):
+        table = Table(box=box.SIMPLE_HEAVY, expand=True, header_style="bold cyan")
+        for column in ("Expediente", "Proyecto", "Tipo", "Archivos", "Señales", "Estado"):
+            table.add_column(column, overflow="fold")
+        for item in data:
+            rep = item["report"]
+            table.add_row(
+                item["id"][5:17],
+                safe_text(rep["project_label"]),
+                rep["input_kind"].upper(),
+                str(rep["files_scanned"]),
+                str(rep["total_signals"]),
+                item["status"],
+            )
+        term.print(Panel(table, title="Expedientes de proyecto · esta página", border_style="#24465c"))
+    elif isinstance(data, list) and all(isinstance(item, dict) and "report" in item for item in data):
         table = Table(box=box.SIMPLE_HEAVY, expand=True, header_style="bold cyan")
         for column in ("Expediente", "Archivo", "Señales", "Estado", "Rev."):
             table.add_column(column, overflow="fold")
@@ -181,6 +214,211 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         term.print(Panel(table, title="Expedientes guardados · esta página", border_style="#24465c"))
         if not data:
             term.print(" No hay expedientes. Empieza con: sentinelforge scan archivo.py")
+    elif isinstance(data, dict) and data.get("report_type") in {
+        "local_project_case", "local_project_scan",
+    }:
+        report = data.get("report", data)
+        state = data["status"]
+        style = "red" if state == "ERROR" else "yellow" if state == "PARTIAL" else "cyan"
+        kind_label = "Archivo ZIP (en memoria)" if report["input_kind"] == "zip" else "Directorio local"
+        if state == "ERROR":
+            state_detail = "ERROR (ningún archivo .py pudo completarse sin fallo técnico)"
+        elif state == "PARTIAL":
+            state_detail = (
+                f"PARTIAL ({report['total_signals']} señal(es), "
+                f"{report['files_with_errors']} error(es), "
+                f"{report['skipped_total']} omitido(s))"
+            )
+        else:
+            state_detail = "COMPLETED (sin coincidencias en SF-PY-001; no garantiza seguridad)"
+        info = Table.grid(padding=(0, 3))
+        info.add_column(style="dim")
+        info.add_column(overflow="fold")
+        info.add_row("Proyecto", safe_text(report["project_label"]))
+        info.add_row("Origen", kind_label)
+        info.add_row("Estado", Text(state_detail, style=style))
+        info.add_row(
+            "Motor",
+            f"{report['detector']} v{report['detector_version']} · Python {report['python_version']}",
+        )
+        info.add_row(
+            "Reglas evaluadas",
+            ", ".join(report["rules"])
+            + " (shell=True literal en subprocess.run/Popen/call/check_call/check_output)",
+        )
+        info.add_row("Modo", "Solo lectura AST · sin extracción a disco · sin ejecución · sin LLM")
+        info.add_row(
+            "Archivos .py",
+            f"{report['files_scanned']} revisados · {report['files_with_signals']} con señales · "
+            f"{report['files_with_errors']} con errores",
+        )
+        info.add_row(
+            "Omitidos / otros",
+            f"{report['skipped_total']} omitido(s) · "
+            f"{report['non_python_files_ignored']} archivo(s) no Python fuera de alcance",
+        )
+        info.add_row(
+            "Bytes revisados",
+            f"{report['total_bytes_scanned']:,} bytes / 2,097,152 máximo",
+        )
+        info.add_row("SHA-256", report["artifact_sha256"])
+        if data.get("id"):
+            info.add_row("Expediente", data["id"])
+            info.add_row("Revisión", str(data["revision"]))
+        term.print(
+            Panel(info, title="Informe de proyecto · qué se revisó", border_style=style, padding=(1, 2))
+        )
+        topology = report.get("topology") or {}
+        langs = topology.get("languages") or []
+        manifests = topology.get("manifests") or []
+        if langs or manifests or topology.get("top_level_dirs"):
+            topo_blocks = []
+            if langs:
+                lt = Table(box=box.SIMPLE, expand=True, header_style="bold cyan")
+                for col in ("Lenguaje", "Detectados", "Analizados AST", "Cobertura"):
+                    lt.add_column(col, overflow="fold")
+                for entry in langs:
+                    cov = (
+                        "AST activo (" + ", ".join(entry["active_rules"]) + ")"
+                        if entry["coverage"] == "ast_rules_active"
+                        else "Solo inventario (sin reglas AST aún)"
+                    )
+                    lt.add_row(
+                        safe_text(entry["display_name"]),
+                        str(entry["files_detected"]),
+                        str(entry["files_analyzed"]),
+                        cov,
+                    )
+                topo_blocks.append(lt)
+            if manifests:
+                topo_blocks.append(Text("Manifiestos de paquetes y compilación:", style="bold"))
+                for man in manifests[:15]:
+                    deps_note = (
+                        f" · {man['dependency_count']} dep(s)"
+                        if man.get("dependency_count")
+                        else ""
+                    )
+                    topo_blocks.append(
+                        Text(
+                            f"  - {safe_text(man['relative_path'])} "
+                            f"({man['ecosystem']} · {man['kind']}{deps_note})"
+                        )
+                    )
+            hier_parts = []
+            if topology.get("top_level_dirs"):
+                hier_parts.append("Carpetas raíz: " + ", ".join(safe_text(d) for d in topology["top_level_dirs"][:10]))
+            if topology.get("package_roots"):
+                hier_parts.append("Raíces de paquete: " + ", ".join(safe_text(r) for r in topology["package_roots"][:8]))
+            if topology.get("max_depth"):
+                hier_parts.append(f"Profundidad máx.: {topology['max_depth']}")
+            if hier_parts:
+                topo_blocks.append(Text(" · ".join(hier_parts), style="dim"))
+            term.print(
+                Panel(
+                    Group(*topo_blocks),
+                    title=f"Arquitectura detectada ({topology.get('supported_languages', 10)} lenguajes objetivo)",
+                    border_style="#24465c",
+                )
+            )
+        flagged = [item for item in report["files"] if item["signals"]]
+        if flagged:
+            lines = []
+            for file_item in flagged:
+                lines.append(Text(safe_text(file_item["relative_path"]), style="bold cyan"))
+                for signal in file_item["signals"]:
+                    loc = (
+                        f"línea {signal['line']}:{signal['column']} -> "
+                        f"{signal['end_line']}:{signal['end_column']}"
+                    )
+                    lines.append(
+                        Text(
+                            f"  - [{signal['rule_id']}] {signal['call']} · {loc} · "
+                            f"huella {signal['fingerprint'][:12]} (sin verificar)",
+                            style="yellow",
+                        )
+                    )
+                    lines.append(Text("    " + safe_text(signal["message"]), style="dim"))
+                lines.append(Text(""))
+            term.print(
+                Panel(Group(*lines[:-1]), title="Hallazgos por archivo · riesgo sin verificar",
+                      border_style="yellow")
+            )
+        elif state != "ERROR":
+            term.print(
+                Panel(
+                    Group(
+                        Text(
+                            f"Se revisaron {report['files_scanned']} archivo(s) .py buscando "
+                            "shell=True literal en llamadas reconocidas a subprocess."
+                        ),
+                        Text("No se encontraron coincidencias para SF-PY-001.", style="bold cyan"),
+                        Text(
+                            "Esto NO revisa dependencias, secretos, Docker ni garantiza seguridad.",
+                            style="dim",
+                        ),
+                    ),
+                    title="Sin coincidencias en SF-PY-001",
+                    border_style="cyan",
+                )
+            )
+        errored = [item for item in report["files"] if item["status"] == "ERROR"]
+        if errored:
+            err_lines = [
+                Text(
+                    f"- {safe_text(item['relative_path'])}: "
+                    + ", ".join(err["code"] for err in item["errors"])
+                )
+                for item in errored
+            ]
+            term.print(
+                Panel(Group(*err_lines), title="Archivos con error técnico", border_style="red")
+            )
+        if report["skipped"]:
+            skip_lines = [
+                Text(
+                    f"- {safe_text(item['relative_path'])} · "
+                    + _SKIP_REASONS.get(item["reason"], item["reason"])
+                )
+                for item in report["skipped"][:30]
+            ]
+            if report["skipped_total"] > 30:
+                skip_lines.append(
+                    Text(
+                        f"... y {report['skipped_total'] - 30} entrada(s) omitida(s) adicional(es).",
+                        style="dim",
+                    )
+                )
+            term.print(
+                Panel(Group(*skip_lines), title="Entradas omitidas (transparencia de alcance)",
+                      border_style="#24465c")
+            )
+        if report.get("limitations"):
+            limits = [Text("- " + safe_text(item)) for item in report["limitations"]]
+            term.print(
+                Panel(Group(*limits), title="Alcance y qué NO se revisó (limitaciones)",
+                      border_style="#24465c")
+            )
+        next_steps = []
+        if data.get("id"):
+            next_steps.append(
+                f"- Reabrir este expediente: sentinelforge project-report {data['id']} --format pretty"
+            )
+        if flagged:
+            sample = safe_text(flagged[0]["relative_path"])
+            target_hint = (
+                f"{safe_text(report['project_label'])}/{sample}"
+                if report["input_kind"] == "directory"
+                else sample
+            )
+            next_steps.append(
+                f"- Para corroboración, trazado e investigador IA sobre un archivo concreto: "
+                f"sentinelforge scan {target_hint} --format pretty"
+            )
+        if next_steps:
+            term.print(
+                Panel(Group(*(Text(s) for s in next_steps)), title="Siguientes pasos",
+                      border_style="#24465c")
+            )
     elif isinstance(data, dict) and (data.get("report_type") == "llm_status" or
             (data.get("report_type") == "llm_run" and data.get("prompt_id") == "context-question.v1")):
         rows = Table.grid(padding=(0, 3))

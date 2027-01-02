@@ -146,6 +146,7 @@ def test_schema_six_migration_preserves_every_existing_row_and_source_values_omi
     service, original = setup_case(database)
     service.answer_local_scan(original.id, answer())
     with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE project_scan_revisions")
         connection.execute("DROP TABLE local_scan_investigations")
         connection.execute("PRAGMA user_version = 6")
         tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -154,7 +155,7 @@ def test_schema_six_migration_preserves_every_existing_row_and_source_values_omi
     latest = AnalysisService(database).get_local_scan(original.id)
     assert latest.schema_version == "1.1" and latest.revision == 3
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         assert {table: connection.execute(f"SELECT * FROM {table}").fetchall() for table in tables} == before
     synthetic = SOURCE.replace(b"copy = command", b"copy = 'EXAMPLE_VALUE_MUST_BE_OMITTED'")
     case = service.create_source_scan("literal.py", synthetic)

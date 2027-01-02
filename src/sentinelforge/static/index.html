@@ -135,23 +135,48 @@ sin caja negra.</h2>
 
         <div class="upload-layout">
           <section class="card upload-card">
-            <h2 data-i18n="new_card_title">Seleccionar archivo .py</h2>
-            <p class="muted" data-i18n="new_card_desc">Se guardan metadatos, hash SHA-256, ubicaciones y limitaciones, no tu código fuente.</p>
-            <form id="scan-form">
-              <label id="drop-zone" class="drop-zone" for="scan-file">
-                <span class="upload-icon">↑</span>
-                <strong id="file-label" data-i18n="new_drop_title">Elige o arrastra un archivo .py</strong>
-                <span id="file-meta" data-i18n="new_drop_meta">UTF-8 · hasta 64 KiB · un archivo a la vez</span>
-                <span class="button secondary" data-i18n="new_browse">Seleccionar archivo</span>
-                <input id="scan-file" type="file" accept=".py" aria-label="Archivo Python">
-              </label>
-              <button class="button primary wide" id="scan-submit" disabled data-i18n="new_submit">Analizar y guardar expediente ↗</button>
-            </form>
-            <p class="fine-print" data-i18n="new_fine">Analiza únicamente código autorizado. Evita archivos con secretos.</p>
-            <div class="example-row">
-              <span data-i18n="new_examples_label">¿Quieres probar sin archivo propio?</span>
-              <button class="text-button" id="example-positive" data-i18n="new_ex_pos">Ejemplo con señal</button>
-              <button class="text-button" id="example-negative" data-i18n="new_ex_neg">Ejemplo sin coincidencia</button>
+            <div class="mode-tabs" role="tablist">
+              <button type="button" id="mode-py" class="mode-tab active" role="tab" aria-selected="true" data-i18n="new_mode_py">Archivo .py</button>
+              <button type="button" id="mode-zip" class="mode-tab" role="tab" aria-selected="false" data-i18n="new_mode_zip">Proyecto .zip</button>
+            </div>
+            <div id="panel-py">
+              <h2 data-i18n="new_card_title">Seleccionar archivo .py</h2>
+              <p class="muted" data-i18n="new_card_desc">Se guardan metadatos, hash SHA-256, ubicaciones y limitaciones, no tu código fuente.</p>
+              <form id="scan-form">
+                <label id="drop-zone" class="drop-zone" for="scan-file">
+                  <span class="upload-icon">↑</span>
+                  <strong id="file-label" data-i18n="new_drop_title">Elige o arrastra un archivo .py</strong>
+                  <span id="file-meta" data-i18n="new_drop_meta">UTF-8 · hasta 64 KiB · un archivo a la vez</span>
+                  <span class="button secondary" data-i18n="new_browse">Seleccionar archivo</span>
+                  <input id="scan-file" type="file" accept=".py" aria-label="Archivo Python">
+                </label>
+                <button class="button primary wide" id="scan-submit" disabled data-i18n="new_submit">Analizar y guardar expediente ↗</button>
+              </form>
+              <p class="fine-print" data-i18n="new_fine">Analiza únicamente código autorizado. Evita archivos con secretos.</p>
+              <div class="example-row">
+                <span data-i18n="new_examples_label">¿Quieres probar sin archivo propio?</span>
+                <button class="text-button" id="example-positive" data-i18n="new_ex_pos">Ejemplo con señal</button>
+                <button class="text-button" id="example-negative" data-i18n="new_ex_neg">Ejemplo sin coincidencia</button>
+              </div>
+            </div>
+            <div id="panel-zip" hidden>
+              <h2 data-i18n="new_zip_title">Subir proyecto en .zip</h2>
+              <p class="muted" data-i18n="new_zip_desc">El archivo .zip se inspecciona en memoria sin extraerlo a disco; nunca se ejecuta código.</p>
+              <form id="zip-form">
+                <label id="zip-drop-zone" class="drop-zone" for="zip-file">
+                  <span class="upload-icon">▤</span>
+                  <strong id="zip-label" data-i18n="new_zip_drop_title">Elige o arrastra un archivo .zip</strong>
+                  <span id="zip-meta" data-i18n="new_zip_drop_meta">Hasta 2 MiB · máximo 100 archivos .py (64 KiB c/u)</span>
+                  <span class="button secondary" data-i18n="new_zip_browse">Seleccionar .zip</span>
+                  <input id="zip-file" type="file" accept=".zip" aria-label="Proyecto ZIP">
+                </label>
+                <button class="button primary wide" id="zip-submit" disabled data-i18n="new_zip_submit">Analizar proyecto ZIP y guardar ↗</button>
+              </form>
+              <p class="fine-print" data-i18n="new_fine">Analiza únicamente código autorizado. Evita archivos con secretos.</p>
+              <div class="example-row">
+                <span data-i18n="new_zip_ex_label">¿Quieres probar un proyecto de ejemplo?</span>
+                <button class="text-button" id="example-zip" data-i18n="new_zip_ex_btn">Ejemplo proyecto ZIP (3 archivos)</button>
+              </div>
             </div>
           </section>
 
@@ -177,12 +202,16 @@ sin caja negra.</h2>
         </div>
 
         <section class="card history-card">
+          <div class="history-tabs">
+            <button type="button" id="hist-tab-files" class="mode-tab active" data-i18n="hist_tab_files">Archivos .py</button>
+            <button type="button" id="hist-tab-projects" class="mode-tab" data-i18n="hist_tab_projects">Proyectos (.zip / dir)</button>
+          </div>
           <div class="table-toolbar">
             <label for="history-search" data-i18n="hist_search_label">Buscar en esta página</label>
             <input id="history-search" placeholder="Archivo o ID…" data-i18n-placeholder="hist_search_ph" type="search">
             <span id="history-page" class="muted"></span>
           </div>
-          <div class="table-scroll">
+          <div id="history-files-wrap" class="table-scroll">
             <table>
               <thead>
                 <tr>
@@ -198,12 +227,111 @@ sin caja negra.</h2>
               <tbody id="history-body"></tbody>
             </table>
           </div>
+          <div id="history-projects-wrap" class="table-scroll" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="hist_col_project">Proyecto / ID</th>
+                  <th data-i18n="hist_col_kind">Origen</th>
+                  <th data-i18n="hist_col_status">Estado</th>
+                  <th data-i18n="hist_col_files">Archivos .py</th>
+                  <th data-i18n="hist_col_signals">Señales</th>
+                  <th data-i18n="hist_col_skipped">Omitidos</th>
+                  <th data-i18n="hist_col_created">Creado</th>
+                  <th data-i18n="hist_col_open">Abrir</th>
+                </tr>
+              </thead>
+              <tbody id="projects-body"></tbody>
+            </table>
+          </div>
           <div class="pagination">
             <button class="button secondary small" id="history-previous" data-i18n="hist_prev">← Anterior</button>
             <span class="muted" data-i18n="hist_per_page">25 resultados por página</span>
             <button class="button secondary small" id="history-next" data-i18n="hist_next">Siguiente →</button>
           </div>
         </section>
+      </section>
+
+      <section id="view-project" class="view" hidden>
+        <a href="#history" class="back-link" data-i18n="case_back">← Volver a expedientes</a>
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow" data-i18n="proj_eyebrow">INFORME DE PROYECTO LOCAL</div>
+            <h1 id="proj-title"></h1>
+            <p id="proj-id" class="mono"></p>
+          </div>
+          <div class="heading-actions">
+            <span id="proj-status" class="badge"></span>
+            <button id="download-project" class="button secondary" data-i18n="case_download">↓ JSON</button>
+          </div>
+        </div>
+
+        <section id="proj-summary" class="card">
+          <div class="card-heading">
+            <div><h2 data-i18n="proj_summary_title">Resumen del proyecto revisado</h2><p data-i18n="proj_summary_sub">Detalle consolidado de archivos revisados, hallazgos y entradas omitidas.</p></div>
+            <span id="proj-signal-count" class="tag"></span>
+          </div>
+          <div id="proj-verdict" class="verdict-banner"></div>
+          <dl id="proj-facts" class="facts-grid"></dl>
+          <div class="hash-line"><span>SHA-256</span><code id="proj-hash"></code></div>
+        </section>
+
+        <section id="proj-topology-card" class="card">
+          <div class="card-heading">
+            <div><h2 data-i18n="proj_topo_title">Arquitectura, lenguajes y manifiestos</h2><p data-i18n="proj_topo_sub">Detección sobre 10 lenguajes objetivo, paquetes de instalación y jerarquía de carpetas.</p></div>
+            <span class="badge purple-badge" data-i18n="proj_topo_badge">10 lenguajes objetivo</span>
+          </div>
+          <div id="proj-topology-body"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-heading">
+            <div><h2 data-i18n="proj_signals_title">Hallazgos por archivo</h2><p data-i18n="proj_signals_sub">Agrupados por ruta relativa; todas las señales siguen sin verificar.</p></div>
+          </div>
+          <div id="proj-signals"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-heading">
+            <div><h2 data-i18n="proj_files_title">Archivos .py inspeccionados</h2><p data-i18n="proj_files_sub">Lista exacta de cada archivo Python evaluado en este expediente.</p></div>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="proj_col_file">Archivo</th>
+                  <th data-i18n="proj_col_status">Estado</th>
+                  <th data-i18n="proj_col_signals">Señales</th>
+                  <th data-i18n="proj_col_size">Tamaño</th>
+                  <th data-i18n="proj_col_hash">SHA-256 (12)</th>
+                </tr>
+              </thead>
+              <tbody id="proj-files-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="proj-skipped-card" class="card" hidden>
+          <div class="card-heading">
+            <div><h2 data-i18n="proj_skipped_title">Entradas omitidas (transparencia de alcance)</h2><p data-i18n="proj_skipped_sub">Directorios ignorados, archivos ocultos o elementos fuera de límite.</p></div>
+            <span id="proj-skipped-badge" class="tag"></span>
+          </div>
+          <p id="proj-skipped-note" class="muted"></p>
+          <ul id="proj-skipped-list" class="limitations-list"></ul>
+        </section>
+
+        <section id="proj-limitations-card" class="card">
+          <div class="card-heading">
+            <div><h2 data-i18n="lim_title">Alcance y qué NO se revisó</h2><p data-i18n="lim_sub">Limitaciones explícitas del motor para evitar falsas certezas.</p></div>
+            <span class="tag">SF-PY-001</span>
+          </div>
+          <ul id="proj-limitations" class="limitations-list"></ul>
+        </section>
+
+        <details class="card">
+          <summary data-i18n="case_json_summary">Contrato JSON completo (para auditoría o automatización)</summary>
+          <pre id="proj-json"></pre>
+        </details>
       </section>
 
       <section id="view-case" class="view" hidden>

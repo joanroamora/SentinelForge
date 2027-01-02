@@ -31,13 +31,14 @@ from .monitor import (
     make_monitor_question,
     make_monitor_statement,
 )
+from .project_scan import ProjectScanCase, ProjectScanReport, new_project_case
 from .scan_case import ScanAnswerReceipt, ScanCase, answer_scan_case, new_scan_case
 from .simulation import SimulationTrace, advance_simulation, enrich_demo_report
 from .source_review import SourceReview, SourceReviewError, SourceReviewReceipt
 from .verifier import VerificationError, VerificationReport
 from .workflow import WorkflowCheckpoint, WorkflowConflictError, next_checkpoint
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_DATABASE_PATH = Path(".sentinelforge/analyses.sqlite3")
 
 
@@ -71,7 +72,7 @@ class SQLiteReportRepository:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version == SCHEMA_VERSION:
             return
-        if version not in (0, 1, 2, 3, 4, 5, 6):
+        if version not in (0, 1, 2, 3, 4, 5, 6, 7):
             raise RuntimeError(f"unsupported_database_schema_version:{version}")
 
         connection.execute("BEGIN IMMEDIATE")
@@ -283,6 +284,23 @@ class SQLiteReportRepository:
                         BEGIN SELECT RAISE(ABORT, 'local_scan_investigations_are_immutable'); END
                     """)
                 version = 7
+            if version == 7:
+                connection.execute("""
+                    CREATE TABLE project_scan_revisions (
+                        analysis_id TEXT NOT NULL,
+                        revision INTEGER NOT NULL CHECK (revision > 0),
+                        record_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        PRIMARY KEY (analysis_id, revision)
+                    )
+                """)
+                for operation in ("UPDATE", "DELETE"):
+                    connection.execute(f"""
+                        CREATE TRIGGER project_scan_revisions_no_{operation.lower()}
+                        BEFORE {operation} ON project_scan_revisions
+                        BEGIN SELECT RAISE(ABORT, 'project_scan_revisions_are_immutable'); END
+                    """)
+                version = 8
             if version != SCHEMA_VERSION:
                 raise RuntimeError(f"unsupported_database_schema_version:{version}")
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -437,6 +455,75 @@ class SQLiteReportRepository:
                 ORDER BY r.created_at DESC, r.analysis_id LIMIT ? OFFSET ?
             """, (limit, offset)).fetchall()
         return [ScanCase.model_validate_json(row[0]) for row in rows]
+
+    @staticmethod
+    def _read_project_scan(
+        connection, analysis_id: str, revision: int | None = None
+    ) -> ProjectScanCase | None:
+        row = connection.execute(
+            "SELECT record_json FROM project_scan_revisions "
+            "WHERE analysis_id = ? AND (? IS NULL OR revision = ?) "
+            "ORDER BY revision DESC LIMIT 1",
+            (analysis_id, revision, revision),
+        ).fetchone()
+        return None if row is None else ProjectScanCase.model_validate_json(row[0])
+
+    def save_project_scan(self, report: ProjectScanReport) -> ProjectScanCase:
+        initial = new_project_case(report)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._read_project_scan(connection, initial.id)
+                if existing is not None:
+                    if existing.report != report:
+                        raise ReportConflictError("project_scan_fingerprint_conflict")
+                    connection.commit()
+                    return existing
+                connection.execute(
+                    "INSERT INTO project_scan_revisions VALUES (?, ?, ?, ?)",
+                    (
+                        initial.id,
+                        initial.revision,
+                        initial.model_dump_json(),
+                        initial.created_at.isoformat(),
+                    ),
+                )
+                self._append_event(
+                    connection,
+                    initial.id,
+                    "project_scan_revision_created",
+                    {
+                        "revision": initial.revision,
+                        "status": initial.status,
+                        "input_kind": report.input_kind,
+                        "files_scanned": report.files_scanned,
+                        "total_signals": report.total_signals,
+                    },
+                )
+                connection.commit()
+                return initial
+            except Exception:
+                connection.rollback()
+                raise
+
+    def get_project_scan(
+        self, analysis_id: str, revision: int | None = None
+    ) -> ProjectScanCase | None:
+        with self._connection() as connection:
+            return self._read_project_scan(connection, analysis_id, revision)
+
+    def list_project_scans(self, *, limit: int = 25, offset: int = 0) -> list[ProjectScanCase]:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("invalid_scan_pagination")
+        with self._connection() as connection:
+            rows = connection.execute("""
+                SELECT r.record_json FROM project_scan_revisions r
+                JOIN (SELECT analysis_id, MAX(revision) AS revision FROM project_scan_revisions
+                      GROUP BY analysis_id) latest
+                  ON r.analysis_id = latest.analysis_id AND r.revision = latest.revision
+                ORDER BY r.created_at DESC, r.analysis_id LIMIT ? OFFSET ?
+            """, (limit, offset)).fetchall()
+        return [ProjectScanCase.model_validate_json(row[0]) for row in rows]
 
     def answer_local_scan(self, analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:
         with self._connection() as connection:

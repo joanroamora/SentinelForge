@@ -25,6 +25,7 @@ from .monitor import (
     MonitorConflictError,
     MonitorQuestion,
 )
+from .project_scan import MAX_ZIP_BYTES, ProjectScanCase, ProjectScanError, normalize_archive_label
 from .repository import ReportConflictError
 from .scan_case import ScanAnswerReceipt, ScanCase
 from .service import AnalysisService
@@ -90,6 +91,56 @@ def create_app(
                     raise HTTPException(status_code=413, detail="source_too_large")
                 content.extend(chunk)
             yield bytes(content)
+
+    @asynccontextmanager
+    async def archive_input(request: Request):
+        media = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if media not in {"application/octet-stream", "application/zip"}:
+            raise HTTPException(status_code=415, detail="expected_octet_stream")
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(status_code=403, detail="origin_not_allowed")
+        if scanner_slots.locked():
+            raise HTTPException(status_code=503, detail="scanner_busy")
+        async with scanner_slots:
+            content = bytearray()
+            async for chunk in request.stream():
+                if len(content) + len(chunk) > MAX_ZIP_BYTES:
+                    raise HTTPException(status_code=413, detail="archive_too_large")
+                content.extend(chunk)
+            yield bytes(content)
+
+    @app.post("/v1/project-scans", response_model=ProjectScanCase)
+    async def project_scan_upload(
+        request: Request, filename: str = Query(max_length=255)
+    ) -> ProjectScanCase:
+        try:
+            label = normalize_archive_label(filename)
+        except ProjectScanError as error:
+            raise HTTPException(status_code=error.http_status, detail=error.code) from error
+        async with archive_input(request) as content:
+            try:
+                return await run_in_threadpool(
+                    app.state.analysis_service.create_zip_scan, label, bytes(content)
+                )
+            except ProjectScanError as error:
+                raise HTTPException(status_code=error.http_status, detail=error.code) from error
+
+    @app.get("/v1/project-scans", response_model=list[ProjectScanCase])
+    def project_scan_history(
+        limit: int = Query(default=25, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[ProjectScanCase]:
+        return app.state.analysis_service.list_project_scans(limit=limit, offset=offset)
+
+    @app.get("/v1/project-scans/{analysis_id}", response_model=ProjectScanCase)
+    def project_scan_detail(
+        analysis_id: str, revision: int | None = Query(default=None, ge=1)
+    ) -> ProjectScanCase:
+        case = app.state.analysis_service.get_project_scan(analysis_id, revision)
+        if case is None:
+            raise HTTPException(status_code=404, detail="project_scan_not_found")
+        return case
 
     @app.post("/v1/local-scans", response_model=ScanCase)
     async def scan_upload(request: Request, filename: str = Query(max_length=1024)) -> ScanCase:
