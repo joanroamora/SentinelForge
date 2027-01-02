@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParameter
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -158,6 +158,16 @@ def create_app(
             raise HTTPException(status_code=404, detail="project_scan_not_found")
         return case
 
+    @app.get("/v1/project-scans/{analysis_id}/sarif")
+    def project_scan_sarif(
+        analysis_id: str, revision: int | None = Query(default=None, ge=1)
+    ) -> JSONResponse:
+        try:
+            doc = app.state.analysis_service.export_project_sarif(analysis_id, revision)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail="project_scan_not_found") from error
+        return JSONResponse(content=doc, media_type="application/sarif+json")
+
     @app.post("/v1/local-scans", response_model=ScanCase)
     async def scan_upload(request: Request, filename: str = Query(max_length=1024)) -> ScanCase:
         try:
@@ -290,6 +300,16 @@ def create_app(
         if case is None:
             raise HTTPException(status_code=404, detail="local_scan_not_found")
         return case
+
+    @app.get("/v1/local-scans/{analysis_id}/sarif")
+    def scan_sarif(
+        analysis_id: str, revision: int | None = Query(default=None, ge=1)
+    ) -> JSONResponse:
+        try:
+            doc = app.state.analysis_service.export_local_scan_sarif(analysis_id, revision)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail="local_scan_not_found") from error
+        return JSONResponse(content=doc, media_type="application/sarif+json")
 
     @app.post("/v1/local-scans/{analysis_id}/answers", response_model=ScanAnswerReceipt)
     def scan_answer(analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:

@@ -1310,6 +1310,20 @@
     URL.revokeObjectURL(url);
   };
 
+  el('download-case-sarif').onclick = () => {
+    if (!current) return;
+    const item = current;
+    action(async () => {
+      const doc = await request('/v1/local-scans/' + encodeURIComponent(item.id) + '/sarif?revision=' + item.revision);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: 'application/sarif+json' }));
+      const link = make('a');
+      link.href = url;
+      link.download = `sentinelforge-${short(item.id)}-r${item.revision}.sarif`;
+      link.click();
+      URL.revokeObjectURL(url);
+    });
+  };
+
   el('download-project').onclick = () => {
     if (!currentProject) return;
     const url = URL.createObjectURL(new Blob([JSON.stringify(currentProject, null, 2)], { type: 'application/json' }));
@@ -1318,6 +1332,20 @@
     link.download = `sentinelforge-project-${short(currentProject.id)}-r${currentProject.revision}.json`;
     link.click();
     URL.revokeObjectURL(url);
+  };
+
+  el('download-project-sarif').onclick = () => {
+    if (!currentProject) return;
+    const item = currentProject;
+    action(async () => {
+      const doc = await request('/v1/project-scans/' + encodeURIComponent(item.id) + '/sarif');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: 'application/sarif+json' }));
+      const link = make('a');
+      link.href = url;
+      link.download = `sentinelforge-project-${short(item.id)}-r${item.revision}.sarif`;
+      link.click();
+      URL.revokeObjectURL(url);
+    });
   };
 
   I.onChange(() => {

@@ -81,6 +81,7 @@ Un flujo vertical demostrable: un proyecto Python de prueba es recibido por CLI 
 - [ADR 0031 · Rulepacks declarativos actualizables, 5 familias AST Python, secretos redactados y Dockerfile](docs/adr/0031-rulepacks-actualizables-y-reglas-transversales.md)
 - [ADR 0032 · Motor AST multilenguaje aislado con Tree-sitter (10 lenguajes)](docs/adr/0032-motor-ast-multilenguaje-treesitter.md)
 - [ADR 0033 · SCA offline-first de dependencias (CVE/OSV) y paquetes de avisos actualizables](docs/adr/0033-sca-dependencias-y-paquetes-osv-actualizables.md)
+- [ADR 0034 · Exportación SARIF 2.1.0 y modo CI/CD determinista](docs/adr/0034-exportacion-sarif-y-modo-ci-determinista.md)
 - [ADR 0021: referencias externas locales](docs/adr/0021-referencias-externas-locales.md)
 - [ADR 0020: validación local y evidencia](docs/adr/0020-validacion-local-y-evidencia.md)
 - [ADR 0019: imports constantes de módulo](docs/adr/0019-imports-constantes-de-modulo.md)
@@ -219,9 +220,12 @@ Para inspeccionar un directorio local o un archivo `.zip` en memoria (sin extrae
 .\.venv\Scripts\python.exe -m sentinelforge.cli advisories-rollback --format pretty
 # Sincronización opcional contra api.osv.dev (envía solo ecosistema, nombre y versión; requiere consentimiento):
 .\.venv\Scripts\python.exe -m sentinelforge.cli advisories-sync . --allow-external --format pretty
+# Modo CI/CD no interactivo (códigos de salida: 0=PASS/WARN, 1=FAIL, 2=ERROR, 3=PARTIAL) + SARIF 2.1.0:
+.\.venv\Scripts\python.exe -m sentinelforge.cli ci-scan src --policy warn --fail-on high --sarif-out sentinelforge.sarif --format pretty
+.\.venv\Scripts\python.exe -m sentinelforge.cli export-sarif <ID_EXPEDIENTE> --out reporte.sarif
 ```
 
-Tanto los *rulepacks* como los paquetes de avisos OSV son datos JSON declarativos verificados por SHA-256 (y firma HMAC-SHA256 opcional); nunca ejecutan código externo. Consulta [ADR 0029](docs/adr/0029-escaneo-proyecto-directorio-y-zip.md), [ADR 0030](docs/adr/0030-arquitectura-multilenguaje-y-manifiestos.md), [ADR 0031](docs/adr/0031-rulepacks-actualizables-y-reglas-transversales.md), [ADR 0032](docs/adr/0032-motor-ast-multilenguaje-treesitter.md) y [ADR 0033](docs/adr/0033-sca-dependencias-y-paquetes-osv-actualizables.md).
+Tanto los *rulepacks* como los paquetes de avisos OSV son datos JSON declarativos verificados por SHA-256 (y firma HMAC-SHA256 opcional); nunca ejecutan código externo. Consulta [ADR 0029](docs/adr/0029-escaneo-proyecto-directorio-y-zip.md), [ADR 0030](docs/adr/0030-arquitectura-multilenguaje-y-manifiestos.md), [ADR 0031](docs/adr/0031-rulepacks-actualizables-y-reglas-transversales.md), [ADR 0032](docs/adr/0032-motor-ast-multilenguaje-treesitter.md), [ADR 0033](docs/adr/0033-sca-dependencias-y-paquetes-osv-actualizables.md) y [ADR 0034](docs/adr/0034-exportacion-sarif-y-modo-ci-determinista.md).
 
 ## Validar la base local antes de integrar cambios
 

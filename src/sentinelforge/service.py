@@ -17,6 +17,12 @@ from .argument_lineage import (
     require_corroboration,
 )
 from .case_agent import AGENT_PROVIDERS, mock_proposal_for_context
+from .ci_gate import (
+    CiPolicyMode,
+    CiPolicyResult,
+    CiSeverityThreshold,
+    evaluate_ci_policy,
+)
 from .contracts import Analysis, AnalysisReport, Evidence, Finding, HumanStatement, ReportRevision
 from .coordination import CoordinatorState, investigate_finding
 from .demo_fixture import (
@@ -53,6 +59,12 @@ from .rulepack import (
     RulepackManager,
     RulepackStatus,
     RulepackVerifyReceipt,
+)
+from .sarif import (
+    project_case_to_sarif,
+    project_report_to_sarif,
+    scan_case_to_sarif,
+    write_sarif_file,
 )
 from .scan_case import ScanAnswerReceipt, ScanCase
 from .simulation import DemoFixtureId, SimulationStartRequest, SimulationTrace
@@ -210,6 +222,70 @@ class AnalysisService:
 
     def list_project_scans(self, *, limit: int = 25, offset: int = 0) -> list[ProjectScanCase]:
         return self._repository.list_project_scans(limit=limit, offset=offset)
+
+    def export_project_sarif(
+        self, analysis_id: str, revision: int | None = None
+    ) -> dict:
+        case = self.get_project_scan(analysis_id, revision)
+        if case is None:
+            raise LookupError("project_scan_not_found")
+        return project_case_to_sarif(case)
+
+    def export_local_scan_sarif(
+        self, analysis_id: str, revision: int | None = None
+    ) -> dict:
+        case = self.get_local_scan(analysis_id, revision)
+        if case is None:
+            raise LookupError("local_scan_not_found")
+        return scan_case_to_sarif(case)
+
+    def export_sarif(self, analysis_id: str, revision: int | None = None) -> dict:
+        if analysis_id.startswith("proj-"):
+            return self.export_project_sarif(analysis_id, revision)
+        if analysis_id.startswith("scan-"):
+            return self.export_local_scan_sarif(analysis_id, revision)
+        raise LookupError("analysis_not_found")
+
+    def run_ci_scan(
+        self,
+        target: str = ".",
+        *,
+        is_zip: bool = False,
+        policy: CiPolicyMode = "fail",
+        fail_on: CiSeverityThreshold = "high",
+        strict_partial: bool = False,
+        sarif_out: str | None = None,
+        save: bool = True,
+        root: Path | None = None,
+    ) -> CiPolicyResult:
+        """Run a non-interactive CI/CD project scan with explicit policy and optional SARIF output."""
+        base_root = Path.cwd() if root is None else root
+        active_pack, _ = self._rulepacks.load_active()
+        active_advisories, _ = self._advisories.load_active()
+        if is_zip:
+            report = scan_local_zip(
+                base_root, target, rulepack=active_pack, advisory_pack=active_advisories
+            )
+        else:
+            report = scan_local_directory(
+                base_root, target, rulepack=active_pack, advisory_pack=active_advisories
+            )
+        analysis_id: str | None = None
+        if save:
+            case = self._repository.save_project_scan(report)
+            analysis_id = case.id
+        written_sarif: str | None = None
+        if sarif_out is not None:
+            sarif_doc = project_report_to_sarif(report, analysis_id=analysis_id)
+            written_sarif = write_sarif_file(base_root, sarif_out, sarif_doc)
+        return evaluate_ci_policy(
+            report,
+            policy=policy,
+            fail_on=fail_on,
+            strict_partial=strict_partial,
+            analysis_id=analysis_id,
+            sarif_output=written_sarif,
+        )
 
     def answer_local_scan(self, analysis_id: str, request: MonitorAnswerRequest) -> ScanAnswerReceipt:
         return self._repository.answer_local_scan(analysis_id, request)

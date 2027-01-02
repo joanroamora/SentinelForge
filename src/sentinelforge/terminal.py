@@ -314,6 +314,45 @@ def emit(value, output: OutputFormat = OutputFormat.auto) -> None:
         if status_block.get("can_rollback") and status_block.get("rollback_target"):
             rows.add_row("Rollback disponible", safe_text(status_block["rollback_target"]))
         term.print(Panel(rows, title=title, border_style="cyan", padding=(1, 2)))
+    elif isinstance(data, dict) and data.get("report_type") == "ci_policy_result":
+        verdict = data["verdict"]
+        style = (
+            "red" if verdict in {"FAIL", "ERROR"}
+            else "yellow" if verdict in {"WARN", "PARTIAL"}
+            else "cyan"
+        )
+        rows = Table.grid(padding=(0, 3))
+        rows.add_column(style="dim")
+        rows.add_column(overflow="fold")
+        rows.add_row("Veredicto CI/CD", Text(f"{verdict} (código de salida {data['exit_code']})", style=f"bold {style}"))
+        rows.add_row("Motivo", safe_text(data["reason"]))
+        rows.add_row("Objetivo", f"{safe_text(data['project_label'])} ({data['input_kind']})")
+        rows.add_row(
+            "Política",
+            f"modo={data['policy']} · umbral>={data['fail_on']} · "
+            f"strict-partial={'sí' if data['strict_partial'] else 'no'} · no interactivo",
+        )
+        rows.add_row("Paquetes", f"{data['rulepack']} · {data['advisory_pack']}")
+        rows.add_row(
+            "Resumen",
+            f"{data['files_scanned']} archivo(s) · {data['code_signals_total']} señal(es) código · "
+            f"{data['sca_findings_total']} aviso(s) SCA · "
+            f"{data['findings_at_or_above_threshold']} en/sobre umbral",
+        )
+        counts = data.get("counts_by_severity") or {}
+        if counts:
+            rows.add_row("Por severidad", ", ".join(f"{k}: {v}" for k, v in counts.items()))
+        if data.get("sarif_output"):
+            rows.add_row("SARIF 2.1.0", safe_text(data["sarif_output"]))
+        if data.get("analysis_id"):
+            rows.add_row("Expediente", data["analysis_id"])
+        rows.add_row(
+            "Revisión pendiente",
+            "Sí (hallazgos estáticos sin verificar; CI no espera entrada interactiva)"
+            if data.get("pending_review")
+            else "No (sin coincidencias en reglas/avisos activos; no garantiza seguridad)",
+        )
+        term.print(Panel(rows, title="Compuerta CI/CD · SentinelForge", border_style=style, padding=(1, 2)))
     elif isinstance(data, dict) and data.get("report_type") in {
         "local_project_case", "local_project_scan",
     }:

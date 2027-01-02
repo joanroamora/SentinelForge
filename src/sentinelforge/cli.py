@@ -1,6 +1,7 @@
 """Typer CLI adapter over the shared AnalysisService."""
 
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, cast
 from uuid import UUID
 
@@ -9,6 +10,7 @@ from pydantic import ValidationError
 
 from .advisory_pack import AdvisoryPackError
 from .argument_lineage import LineageError
+from .ci_gate import CiPolicyMode, CiSeverityThreshold
 from .evaluation import EvaluationError
 from .evaluation_contracts import BuiltinCorpus
 from .investigator import ArgumentForm, InvestigationError
@@ -19,6 +21,7 @@ from .local_source import LocalSourceError
 from .monitor import MonitorAnswerRequest, MonitorConflictError
 from .project_scan import ProjectScanError
 from .rulepack import RulepackError
+from .sarif import SarifExportError, write_sarif_file
 from .service import AnalysisService
 from .simulation import DemoFixtureId
 from .source_review import SourceReviewError
@@ -36,6 +39,20 @@ class DemoFixtureOption(str, Enum):
     auth_disabled = "auth-disabled"
     auth_enabled = "auth-enabled"
     source_missing = "source-missing"
+
+
+class CiPolicyOption(str, Enum):
+    fail = "fail"
+    warn = "warn"
+    pass_mode = "pass"
+
+
+class CiSeverityOption(str, Enum):
+    critical = "critical"
+    high = "high"
+    warning = "warning"
+    info = "info"
+    none = "none"
 
 
 @app.callback()
@@ -381,6 +398,58 @@ def project_report(
         typer.echo("project_scan_not_found", err=True)
         raise typer.Exit(code=2)
     emit(case, output)
+
+
+@app.command()
+def export_sarif(
+    analysis_id: str,
+    revision: Annotated[int | None, typer.Option(min=1)] = None,
+    out: Annotated[str | None, typer.Option("--out", help="Ruta relativa .sarif/.json donde guardar.")] = None,
+) -> None:
+    """Exporta un expediente real (proj-... o scan-...) en formato estándar SARIF 2.1.0."""
+    try:
+        doc = AnalysisService().export_sarif(analysis_id, revision)
+        if out is not None:
+            saved = write_sarif_file(Path.cwd(), out, doc)
+            emit({"report_type": "sarif_export", "analysis_id": analysis_id, "output_path": saved}, OutputFormat.json)
+            return
+    except LookupError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    except (SarifExportError, LocalSourceError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(doc, OutputFormat.json)
+
+
+@app.command()
+def ci_scan(
+    target: Annotated[str, typer.Argument(help="Directorio relativo o archivo .zip (con --zip).")] = ".",
+    is_zip: Annotated[bool, typer.Option("--zip", help="Interpreta TARGET como archivo .zip en memoria.")] = False,
+    policy: Annotated[CiPolicyOption, typer.Option("--policy", help="Política CI/CD: fail, warn o pass.")] = CiPolicyOption.fail,
+    fail_on: Annotated[CiSeverityOption, typer.Option("--fail-on", help="Severidad mínima que dispara la política.")] = CiSeverityOption.high,
+    strict_partial: Annotated[bool, typer.Option("--strict-partial", help="Devuelve código 3 si el escaneo quedó incompleto.")] = False,
+    sarif_out: Annotated[str | None, typer.Option("--sarif-out", help="Exporta SARIF 2.1.0 a una ruta relativa .sarif/.json.")] = None,
+    save: Annotated[bool, typer.Option("--save/--no-save", help="Guardar expediente en SQLite local.")] = True,
+    output: Annotated[OutputFormat, typer.Option("--format")] = OutputFormat.auto,
+) -> None:
+    """Modo CI/CD no interactivo: nunca espera stdin; códigos 0=OK/WARN, 1=FAIL, 2=ERROR, 3=PARTIAL."""
+    try:
+        result = AnalysisService().run_ci_scan(
+            target,
+            is_zip=is_zip,
+            policy=cast(CiPolicyMode, policy.value),
+            fail_on=cast(CiSeverityThreshold, fail_on.value),
+            strict_partial=strict_partial,
+            sarif_out=sarif_out,
+            save=save,
+        )
+    except (ProjectScanError, LocalSourceError, RulepackError, AdvisoryPackError, SarifExportError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=2) from error
+    emit(result, output)
+    if result.exit_code != 0:
+        raise typer.Exit(code=result.exit_code)
 
 
 @app.command()
